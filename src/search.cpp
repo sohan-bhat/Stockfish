@@ -866,6 +866,7 @@ Value Search::Worker::search(
 
     SearchedList capturesSearched;
     SearchedList quietsSearched;
+    SearchedList quietsResearched;
 
     // Step 1. Initialize node
     ss->inCheck   = pos.checkers();
@@ -1513,6 +1514,9 @@ moves_loop:  // When in check, search starts here
                 if (newDepth > d)
                     value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);
 
+                if (newDepth > d && !capture && moveCount <= SEARCHEDLIST_CAPACITY)
+                    quietsResearched.push_back(move);
+
                 // Post LMR continuation history updates
                 update_continuation_histories(ss, movedPiece, move.to_sq(), 1305);
             }
@@ -1650,6 +1654,13 @@ moves_loop:  // When in check, search starts here
     {
         update_all_stats(pos, ss, *this, bestMove, prevSq, quietsSearched, capturesSearched,
                          depth + (!ss->inCheck && ss->staticEval <= bestValue), ttData.move);
+
+        // Update history once more for quiet moves that needed a full-depth re-search
+        if (!pos.capture_stage(bestMove))
+            for (Move m : quietsResearched)
+                update_quiet_histories(pos, ss, *this, m,
+                                       std::min(133 * depth - 85, 1379) * (m == bestMove ? 1 : -1));
+
         if (!PvNode)
             ttMoveHistory << (bestMove == ttData.move ? 948 : -786);
     }
