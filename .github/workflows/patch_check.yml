@@ -1,0 +1,150 @@
+name: Patch check
+on:
+  push:
+    branches:
+      - ci-researched-move-history
+
+permissions:
+  contents: read
+
+env:
+  BASE: 58bd5c3e123f6a4f3cbb68762375673b993d8c6d
+  BASE_BENCH: 2753196
+  PATCH_BENCH: 2380836
+
+jobs:
+  bench:
+    name: bench ${{ matrix.side }} ${{ matrix.comp }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, patch]
+        comp: [gcc, clang]
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the base commit
+        if: matrix.side == 'base'
+        run: git checkout -q "$BASE"
+      - name: Build
+        run: make -j4 build ARCH=x86-64-avx2 COMP=${{ matrix.comp }} > build.log 2>&1 || { tail -50 build.log; exit 1; }
+      - name: Bench twice
+        run: |
+          echo "RESULT warnings $(grep -c 'warning:' build.log || true)"
+          for i in 1 2; do echo "RESULT ${{ matrix.side }} ${{ matrix.comp }} run $i $(../tests/signature.sh)"; done
+      - name: Compare the base with its published bench
+        if: matrix.side == 'base'
+        run: ../tests/signature.sh "$BASE_BENCH"
+
+  debug:
+    name: debug asserts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build and bench with asserts
+        run: |
+          export CXXFLAGS="-Werror -D_GLIBCXX_DEBUG"
+          make -j4 build ARCH=x86-64-avx2 optimize=no debug=yes > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          echo "RESULT debug $(../tests/signature.sh)"
+
+  tests:
+    name: perft reprosearch signature
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq expect > /dev/null
+      - run: make -j4 build ARCH=x86-64-avx2 > build.log 2>&1 || { tail -50 build.log; exit 1; }
+      - run: ../tests/perft.sh
+      - run: ../tests/reprosearch.sh
+      - name: Signature against the earlier patch bench
+        run: ../tests/signature.sh "$PATCH_BENCH"
+
+  format:
+    name: clang-format 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check the changed file
+        run: |
+          pipx install clang-format==20.1.8 > /dev/null
+          clang-format --version
+          clang-format --style=file src/search.cpp | diff -u src/search.cpp - && echo "RESULT format clean"
+
+  nps:
+    name: speed and update count
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build base, patch and a counting copy
+        run: |
+          git worktree add -q ../base "$BASE"
+          git worktree add -q ../count HEAD
+          python3 - <<'P'
+          p = '../count/src/search.cpp'
+          s = open(p).read()
+          a = "        update_all_stats(pos, ss, *this, bestMove, prevSq, quietsSearched, capturesSearched,\n"
+          b = "                update_quiet_histories(pos, ss, *this, m,\n"
+          assert s.count(a) == 1 and s.count(b) == 1
+          s = s.replace(a, "        dbg_hit_on(!pos.capture_stage(bestMove), 0);\n" + a)
+          s = s.replace(b, "                dbg_hit_on(m == bestMove, 1),\n" + b)
+          open(p, 'w').write(s)
+          P
+          (cd src && make net > /dev/null 2>&1)
+          for d in ../base ../count; do cp src/*.nnue $d/src/; done
+          (cd src && make -j4 profile-build ARCH=x86-64-avx2 > build.log 2>&1) || { tail -50 src/build.log; exit 1; }
+          (cd ../base/src && make -j4 profile-build ARCH=x86-64-avx2 > build.log 2>&1) || { tail -50 ../base/src/build.log; exit 1; }
+          (cd ../count/src && make -j4 build ARCH=x86-64-avx2 > build.log 2>&1) || { tail -50 ../count/src/build.log; exit 1; }
+      - name: Count the extra updates
+        run: |
+          cd ../count/src
+          ./stockfish bench 2>&1 | grep -E 'Hit #|Nodes searched'
+      - name: Alternate base and patch
+        run: |
+          nps() { "$1" bench 2>&1 | awk '/Nodes\/second/ {print $3}'; }
+          nps ../base/src/stockfish > /dev/null; nps src/stockfish > /dev/null
+          for i in $(seq 1 60); do
+            if [ $((i % 2)) = 1 ]; then b=$(nps ../base/src/stockfish); p=$(nps src/stockfish)
+            else p=$(nps src/stockfish); b=$(nps ../base/src/stockfish); fi
+            echo "$b $p" | tee -a pairs.txt
+          done
+          python3 - <<'P'
+          import statistics as st
+          r = [tuple(map(int, l.split())) for l in open('pairs.txt')]
+          d = [100 * (p / b - 1) for b, p in r]
+          se = st.stdev(d) / len(d) ** 0.5
+          print(f"RESULT nps base {st.mean(b for b, _ in r):.0f} patch {st.mean(p for _, p in r):.0f} "
+                f"difference {st.mean(d):+.2f}% +- {2.001 * se:.2f}% (95%, {len(d)} pairs)")
+          P
