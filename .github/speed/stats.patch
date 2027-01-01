@@ -11,18 +11,67 @@ index a3df6665..6f3d09cc 100644
  #include <algorithm>  // IWYU pragma: keep
  #include <array>
 diff --git a/src/nnue/nnue_accumulator.cpp b/src/nnue/nnue_accumulator.cpp
-index 160c45b5..517c48e5 100644
+index 160c45b5..bed52130 100644
 --- a/src/nnue/nnue_accumulator.cpp
 +++ b/src/nnue/nnue_accumulator.cpp
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,12 @@
  */
  
  #include "nnue_accumulator.h"
 +#include "../stats.h"
++#include <iterator>
++#include <map>
++#include <string>
++#include <tuple>
++#include <vector>
  
  #include <algorithm>
  #include <array>
-@@ -80,6 +81,13 @@ void AccumulatorStack::reset() noexcept {
+@@ -61,6 +67,43 @@ void update_accumulator_refresh_cache(Color                     perspective,
+ 
+ }
+ 
++namespace {
++const char* statKind = "?";
++
++// A cache entry that would also hold the threats and pawn pairs
++struct SimEntry {
++    std::vector<const i8*>       rows;
++    std::array<Piece, SQUARE_NB> pieces{};
++};
++
++void simulate(const char* name, std::map<std::tuple<int, int, int>, SimEntry>& table, std::tuple<int, int, int> key,
++              const Position& pos, Color perspective, const ThreatWeightType* weights) {
++    RowLists l;
++    ThreatFeatureSet::list_active_rows(perspective, pos, weights, l);
++    PairFeatureSet::list_active_rows(perspective, pos, weights, l);
++    std::vector<const i8*> now(&l.rows[RowLists::MaxRows], l.added);
++    std::sort(now.begin(), now.end());
++    auto&                  e = table[key];
++    std::vector<const i8*> d;
++    std::set_symmetric_difference(now.begin(), now.end(), e.rows.begin(), e.rows.end(), std::back_inserter(d));
++    int psq = 0;
++    for (Square sq = SQUARE_ZERO; sq < SQUARE_NB; ++sq)
++        if (e.pieces[sq] != pos.piece_on(sq))
++            psq += (e.pieces[sq] != NO_PIECE) + (pos.piece_on(sq) != NO_PIECE);
++    const std::string n(name);
++    STAT_H((n + " active rows").c_str(), long(now.size()));
++    STAT_H((n + " changed threat and pair rows").c_str(), long(d.size()));
++    STAT_H((n + " changed psq rows").c_str(), psq);
++    const int pairsFull = (int(now.size()) + 1) / 2 + (psq + 1) / 2, pairsDiff = (int(d.size()) + psq + 1) / 2;
++    STAT_N((n + " pairs, refresh as now").c_str(), pairsFull);
++    STAT_N((n + " pairs, with cached threats").c_str(), pairsDiff);
++    STAT_N((n + " pairs, better of both").c_str(), std::min(pairsFull, pairsDiff));
++    e.rows   = now;
++    e.pieces = pos.piece_array();
++}
++std::map<std::tuple<int, int, int>, SimEntry> sim1, sim2;
++}
++
+ const AccumulatorState& AccumulatorStack::latest() const noexcept { return accumulators[size - 1]; }
+ 
+ AccumulatorState& AccumulatorStack::mut_latest() noexcept { return accumulators[size - 1]; }
+@@ -80,6 +123,13 @@ void AccumulatorStack::reset() noexcept {
  Dirties& AccumulatorStack::push(const Position& pos) noexcept {
      assert(size < MaxSize);
      auto& st       = accumulators[size];
@@ -36,7 +85,7 @@ index 160c45b5..517c48e5 100644
      st.blockBefore = PSQFeatureSet::block_state(pos);
      new (&st.dirtyThreats) DirtyThreats;
      new (&st.dirtyPawnPairs) DirtyPawnPairs;
-@@ -98,6 +106,17 @@ void AccumulatorStack::evaluate(const Position&           pos,
+@@ -98,6 +148,17 @@ void AccumulatorStack::evaluate(const Position&           pos,
                                  [[maybe_unused]] AccumulatorCaches& cache) noexcept {
      const usize last_white = find_last_usable_accumulator(WHITE, pos);
      const usize last_black = find_last_usable_accumulator(BLACK, pos);
@@ -54,76 +103,107 @@ index 160c45b5..517c48e5 100644
  
      if (accumulators[last_white].computed(WHITE) && accumulators[last_black].computed(BLACK))
          forward_update_incremental_both(pos, featureTransformer, last_white, last_black);
-@@ -120,6 +139,7 @@ void AccumulatorStack::evaluate_side(Color                     perspective,
+@@ -120,6 +181,26 @@ void AccumulatorStack::evaluate_side(Color                     perspective,
  
      else
      {
 +        STAT_C("refresh");
++        {
++            const int    n      = pos.count<ALL_PIECES>();
++            const Square ksq    = pos.square<KING>(perspective);
++            const int    block  = PSQFeatureSet::block(pos, perspective);
++            const auto&  target = accumulators[last_usable_accum];
++            const Square oldKsq = target.dirtyPiece.pc == make_piece(perspective, KING) ? target.dirtyPiece.from : ksq;
++            const char*  why    = last_usable_accum == 0 ? "root"
++                                : ((int(oldKsq) ^ int(ksq)) & FILE_E) ? "king crosses the middle"
++                                : (oldKsq == ksq && target.blockBefore[perspective] == block) ? "other"
++                                : n < 15 ? (oldKsq != ksq ? "king move, few pieces" : "block change, few pieces")
++                                         : "no computed accumulator before";
++            STAT_C((std::string("refresh: ") + why).c_str());
++            STAT_H("refresh: pieces", n);
++            STAT_H("refresh: distance to the last move", long(size - 1 - last_usable_accum));
++            const auto key = std::make_tuple(block, int(ksq), int(perspective));
++            const auto* w = featureTransformer.threatAndPpWeights.data();
++            simulate("sim refreshes only,", sim1, key, pos, perspective, w);
++            simulate("sim all,", sim2, key, pos, perspective, w);
++        }
          update_accumulator_refresh_cache(perspective, featureTransformer, pos, mut_latest(), cache);
          backward_update_incremental(perspective, pos, featureTransformer, last_usable_accum);
      }
-@@ -497,6 +517,37 @@ sf_never_inline void update_accumulator(const i16* from, i16* to, RowLists& list
+@@ -406,6 +487,7 @@ sf_always_inline Tile apply_feature_single([[maybe_unused]] IndexType j, Tile ac
+ 
+ constexpr int MaxRows = RowLists::MaxRows;
+ 
++
+ static_assert(MaxRows
+               == PSQFeatureSet::MaxActiveDimensions + ThreatFeatureSet::MaxActiveDimensions);
+ static_assert(RowLists::RowSize == Dimensions);
+@@ -497,6 +579,11 @@ sf_never_inline void update_accumulator(const i16* from, i16* to, RowLists& list
      count += count & 1;
  
      const i32* signs = &RowSigns[MaxRows - removed];
 +    {
-+        int real = int(lists.added - rows), added = real - removed;
-+        STAT_H("rows per update", real);
-+        STAT_H("removed rows per update", removed);
-+        STAT_H("added rows per update", added);
-+        int nr = 0, na = 0;
-+        int tn[8][2] = {};
-+        for (int i = 0; i < real; ++i)
-+        {
-+            const auto& m = SfStats::get().row(reinterpret_cast<const signed char*>(rows[i]));
-+            int all = 0;
-+            for (int t = 0; t < 8; ++t)
-+            {
-+                all = std::max(all, int(m[t]));
-+                STAT_C(m[t] <= 31 ? "tile max<=31" : m[t] <= 63 ? "tile max<=63" : "tile wide");
-+                tn[t][i >= removed] += m[t] <= 63;
-+            }
-+            STAT_H("row max by access", all);
-+            STAT_C(all <= 31 ? "row max<=31" : all <= 63 ? "row max<=63" : "row wide");
-+            (i < removed ? nr : na) += all <= 63;
-+        }
-+        STAT_N("row pairs now", count / 2);
-+        STAT_N("row narrow same sign pairs", nr / 2 + na / 2);
-+        STAT_N("row pairs with narrow fusing", (removed - nr + nr / 2 + nr % 2 + added - na + na / 2 + na % 2 + 1) / 2);
-+        for (int t = 0; t < 8; ++t)
-+        {
-+            STAT_N("tile pairs now", count / 2);
-+            STAT_N("tile pairs with narrow fusing",
-+                   (removed - tn[t][0] + (tn[t][0] + 1) / 2 + added - tn[t][1] + (tn[t][1] + 1) / 2 + 1) / 2);
-+        }
++        const int real = int(lists.added - rows);
++        STAT_H((std::string("rows: ") + statKind).c_str(), real);
++        STAT_N((std::string("row pairs: ") + statKind).c_str(), count / 2);
 +    }
  
      // Takes back what the offsets of 128 of all rows add up to
      const vec_t offset = vec_set_16(i16(128 * (2 * removed - count)));
-@@ -544,6 +595,7 @@ void update_accumulator_incremental(Color                     perspective,
+@@ -544,6 +631,8 @@ void update_accumulator_incremental(Color                     perspective,
      assert(!target_state.computed(perspective));
  
      const Dirties& dirties    = Forward ? target_state : computed;
 +    STAT_C(Forward ? "update one side forward" : "update one side backward");
++    statKind = Forward ? "one side forward" : "one side backward";
      const auto*    psqWeights = featureTransformer.psq_weights(psqBlock);
      const auto*    thrWeights = featureTransformer.threatAndPpWeights.data();
  
-@@ -579,6 +631,7 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
+@@ -579,6 +668,8 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
  
      const auto* thrWeights = featureTransformer.threatAndPpWeights.data();
      RowLists    lists;
 +    STAT_C("update both");
++    statKind = "both";
  
      // RowLists::turn() works on the addresses
      assert(reinterpret_cast<std::uintptr_t>(thrWeights) % (4 * RowLists::RowSize) == 0);
-@@ -844,6 +897,7 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
+@@ -719,6 +810,7 @@ void update_cache_entry(AccumulatorCaches::Entry&           entry,
+     const Bitboard changedBB = get_changed_pieces(entry.pieces, pieces);
+     if (!changedBB)
+         return;
++    statKind = "cache entry";
+ 
+     const Bitboard removedBB = changedBB & entry.pieceBB;
+     const Bitboard addedBB   = changedBB & pieceBB;
+@@ -802,6 +894,7 @@ void update_accumulator_refresh_cache(Color                     perspective,
+     RowLists lists;
+     ThreatFeatureSet::list_active_rows(perspective, pos, thrWeights, lists);
+     PairFeatureSet::list_active_rows(perspective, pos, thrWeights, lists);
++    statKind = "refresh";
+     update_accumulator(entry.accumulation.data(), accumulator.accumulation[perspective].data(),
+                        lists);
+ 
+@@ -844,6 +937,11 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
          forward_update_incremental(perspective, oldKsq, oldBlock, featureTransformer, begin, idx);
      }
  
 +    STAT_C("hybrid update");
++    STAT_H("hybrid: pieces", pos.count<ALL_PIECES>());
++    STAT_H("hybrid: distance to the last move", long(size - 1 - idx));
++    simulate("sim all,", sim2, std::make_tuple(psqBlock, int(ksq), int(perspective)), pos, perspective,
++             featureTransformer.threatAndPpWeights.data());
      auto     pieces  = pos.piece_array();
      Bitboard pieceBB = pos.pieces();
  
+@@ -875,6 +973,7 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
+                                         false);
+     PairFeatureSet::list_changed_rows(perspective, ksq, target.dirtyPawnPairs, thrWeights, lists,
+                                       false);
++    statKind = "hybrid";
+     update_accumulator(accumulators[idx - 1].accumulation[perspective].data(), toAcc.data(), lists);
+ 
+     // But it has a whole bunch of psq weights for the wrong king bucket or block, which we need to
 diff --git a/src/nnue/nnue_accumulator.h b/src/nnue/nnue_accumulator.h
 index f927da13..3029b5b5 100644
 --- a/src/nnue/nnue_accumulator.h

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Build several commits with the same flags and compare their bench times in pairs.
+"""Compare the bench times of the builds of build.py in pairs.
 
 Base and candidate of a pair run at the same moment on two different physical cores, and swap the
-cores for the next pair, so that both see the same noise. Every build exists once for every padding:
-a few unused bytes in front of the hot code, which move all of it relative to the cache lines. So the
-mean over the paddings does not hang on the luck of one layout.
+cores for the next pair, so that both see the same noise. Every build exists once for every padding,
+so the mean over the paddings does not hang on the luck of one code layout.
 """
 import argparse
 import json
@@ -13,7 +12,6 @@ import os
 import pathlib
 import random
 import re
-import shutil
 import statistics
 import subprocess
 import sys
@@ -21,40 +19,29 @@ import time
 
 p = argparse.ArgumentParser()
 p.add_argument("--config", required=True)
-p.add_argument("--comp", required=True)
-p.add_argument("--arch", required=True)
+p.add_argument("--builds", required=True)
 p.add_argument("--out", required=True)
 p.add_argument("--seed", type=int, default=0)
 a = p.parse_args()
 cfg = json.load(open(a.config))
-out = pathlib.Path(a.out)
+builds = pathlib.Path(a.builds).resolve()
+index = json.load(open(builds / "index.json"))
+out = pathlib.Path(a.out).resolve()
 out.mkdir(parents=True, exist_ok=True)
-repo = pathlib.Path.cwd()
-build_root = repo.parent / "builds"
-build_root.mkdir(exist_ok=True)
-base = cfg["base"]
-cands = cfg["candidates"]
+base, cands = cfg["base"], cfg["candidates"]
 pads = cfg.get("pads", [0])
-pairs = cfg.get("pairs", 64)
+rounds = cfg.get("rounds", 16)
 expected = cfg.get("signature", 2828018)
 bench_args = cfg.get("bench", "bench").split()
 rng = random.Random(a.seed)
 
 
-def sh(cmd, **kw):
-    return subprocess.run(cmd, shell=isinstance(cmd, str), check=True, text=True,
-                          capture_output=True, **kw).stdout
+def sh(cmd):
+    return subprocess.run(cmd, check=True, text=True, capture_output=True).stdout
 
 
-model = re.search(r"Model name:\s*(.*)", sh("lscpu")).group(1)
-flags = open("/proc/cpuinfo").read()
-arch = a.arch
-if arch == "best":
-    arch = "x86-64-avx512icl" if "avx512_vbmi2" in flags else "x86-64-bmi2"
-if arch == "x86-64-avx512icl" and "avx512_vbmi2" not in flags:
-    arch = "x86-64-bmi2"
-compiler = sh("g++ --version" if a.comp == "gcc" else "clang++ --version").split("\n")[0]
-print(f"RESULT cpu {model} | {compiler} | {arch} | seed {a.seed}", flush=True)
+model = re.search(r"Model name:\s*(.*)", sh(["lscpu"])).group(1)
+print(f"RESULT cpu {model} | {index['comp']} {index['arch']} | seed {a.seed} | {' '.join(bench_args)}", flush=True)
 
 # one logical cpu of every physical core
 cores = {}
@@ -67,37 +54,16 @@ if len(slots) < 2:
     slots = [0, 1]
 print("RESULT cores used", slots, "of", sorted(cores), flush=True)
 
-net_dir = None
-
-
-def build(name, ref, pad):
-    global net_dir
-    d = build_root / f"{name}_{pad}"
-    sh(["git", "worktree", "add", "--detach", "-f", str(d), ref])
-    src = d / "src"
-    if net_dir:
-        for f in net_dir.glob("nn-*.nnue"):
-            if not (src / f.name).exists():
-                os.link(f, src / f.name)
-    if pad:
-        with open(src / "misc.cpp", "a") as f:
-            f.write('\nasm(".pushsection .text.hot,\\"ax\\",@progbits; .skip %d, 0xCC; .popsection");\n'
-                    % pad)
-            f.write('asm(".pushsection .text,\\"ax\\",@progbits; .skip %d, 0xCC; .popsection");\n' % pad)
-    t = time.time()
-    r = subprocess.run(["make", f"-j{os.cpu_count()}", "profile-build", f"ARCH={arch}",
-                        f"COMP={a.comp}"], cwd=src, text=True, capture_output=True)
-    (out / f"build_{name}_{pad}.log").write_text(r.stdout + r.stderr)
-    if r.returncode:
-        print(r.stdout[-3000:], r.stderr[-3000:])
-        sys.exit(f"build of {name} failed")
-    if not net_dir:
-        net_dir = src
-    exe = build_root / f"sf_{name}_{pad}"
-    shutil.copy(src / "stockfish", exe)
-    text = re.search(r"\.text\s+(\d+)", sh(["size", "-A", str(exe)])).group(1)
-    print(f"RESULT built {name} pad {pad} in {time.time() - t:.0f} s, .text {text}", flush=True)
-    return exe
+weights = (builds / "net").read_bytes()
+exes = {}
+for key, b in index["builds"].items():
+    name, pad = key.split("|")
+    data = (builds / b["file"]).read_bytes()
+    exe = out / b["file"]
+    exe.write_bytes(data[:b["at"]] + weights + data[b["at"]:])
+    assert exe.stat().st_size == b["size"]
+    exe.chmod(0o755)
+    exes[name, int(pad)] = exe
 
 
 def start(exe, cpu):
@@ -114,42 +80,50 @@ def finish(proc):
     return ms, nodes, ru.ru_utime + ru.ru_stime
 
 
-names = [base["name"]] + [c["name"] for c in cands]
-refs = {base["name"]: base["ref"], **{c["name"]: c["ref"] for c in cands}}
-exes = {(n, pad): build(n, refs[n], pad) for pad in pads for n in names}
-
-signatures = {}
-for key, exe in exes.items():
+hw = False
+if subprocess.run("command -v perf", shell=True, capture_output=True).returncode == 0:
+    t = subprocess.run(["perf", "stat", "-x,", "-e", "instructions:u", "true"], text=True, capture_output=True).stderr
+    hw = bool(re.search(r"^\d+,", t, re.M))
+print("RESULT hardware counters", hw, flush=True)
+bad = {}
+for (name, pad), exe in exes.items():
     ms, nodes, cpu = finish(start(exe, slots[0]))
-    signatures[key] = nodes
-    print(f"RESULT signature {key[0]} pad {key[1]}: {nodes}, {1000 * nodes / ms:.0f} nps", flush=True)
-bad = {k: v for k, v in signatures.items() if expected and v != expected}
+    if expected and nodes != expected:
+        bad[name] = nodes
+    extra = ""
+    if hw:
+        t = subprocess.run(["perf", "stat", "-x,", "-e", "instructions:u,cycles:u,branch-misses:u,L1-dcache-load-misses:u",
+                            "taskset", "-c", str(slots[0]), str(exe)] + bench_args, text=True, capture_output=True).stderr
+        c = dict((m[1], int(m[0])) for m in re.findall(r"^(\d+),,([\w\-]+):u", t, re.M))
+        extra = ", " + ", ".join(f"{k} {v / 1e6:.1f} M" for k, v in c.items())
+    print(f"RESULT signature {name} pad {pad}: {nodes}, {1000 * nodes / ms:.0f} nps{extra}", flush=True)
 if bad and not cfg.get("allow_other_signature"):
     sys.exit(f"wrong signature: {bad}")
 
 rows = []
-jobs = [(c["name"], pad) for c in cands for pad in pads]
-deadline = time.time() + 60 * cfg.get("minutes", 30)
+jobs = [(c["name"], pad, pad + c.get("shift", 0)) for c in cands for pad in pads]
+deadline = time.time() + 60 * cfg.get("minutes", 25)
 done = 0
-for i in range(pairs):
+for i in range(rounds):
     rng.shuffle(jobs)
     for swap in (0, 1):
-        for name, pad in jobs:
+        for name, pad, cand_pad in jobs:
             s = slots[::-1] if swap ^ (i & 1) else slots
-            pb, pc = start(exes[base["name"], pad], s[0]), start(exes[name, pad], s[1])
+            pb, pc = start(exes[base["name"], pad], s[0]), start(exes[name, cand_pad], s[1])
             rb, rc = finish(pb), finish(pc)
-            rows.append(dict(cand=name, pad=pad, i=i, swap=swap, slot=s[1], base_ms=rb[0],
-                             cand_ms=rc[0], base_cpu=rb[2], cand_cpu=rc[2]))
+            rows.append(dict(cand=name, pad=pad, i=i, swap=swap, slot=s[1], base_ms=rb[0], cand_ms=rc[0],
+                             base_cpu=rb[2], cand_cpu=rc[2]))
     done = i + 1
     if time.time() > deadline:
         break
-json.dump(rows, open(out / "pairs.json", "w"))
+json.dump(dict(cpu=model, comp=index["comp"], arch=index["arch"], rows=rows), open(out / "pairs.json", "w"))
+T = {2: 12.7, 3: 4.30, 4: 3.18, 5: 2.78, 6: 2.57, 7: 2.45, 8: 2.36}
 
 
 def summary(values):
-    m = statistics.fmean(values)
-    sd = statistics.stdev(values) if len(values) > 1 else float("nan")
-    return m, 1.98 * sd / math.sqrt(len(values)), sd
+    n = len(values)
+    sd = statistics.stdev(values) if n > 1 else float("nan")
+    return statistics.fmean(values), T.get(n, 2.0) * sd / math.sqrt(n), sd
 
 
 print(f"RESULT {done} rounds, each with two pairs for every candidate and padding")
@@ -161,17 +135,13 @@ for what in ("ms", "cpu"):
             by_round = {}
             for r in rows:
                 if r["cand"] == c["name"] and pad in ("all", r["pad"]):
-                    d = math.log(r["base_" + what] / r["cand_" + what])
-                    by_round.setdefault((r["i"], r["pad"]), []).append(d)
+                    by_round.setdefault((r["i"], r["pad"]), []).append(math.log(r["base_" + what] / r["cand_" + what]))
             values = [100 * statistics.fmean(v) for v in by_round.values()]
             m, ci, sd = summary(values)
             if pad != "all":
                 per_pad.append(m)
-            med = statistics.median(values)
             print(f"RESULT {what:3} {c['name']:>24} pad {pad!s:>3}: speed {m:+.3f} % +- {ci:.3f} "
-                  f"(median {med:+.3f}, sd {sd:.2f}, n {len(values)})")
+                  f"(median {statistics.median(values):+.3f}, sd {sd:.2f}, pairs {2 * len(values)})")
         if len(per_pad) > 1:
-            m, _, sd = summary(per_pad)
-            t = {2: 12.7, 3: 4.30, 4: 3.18, 5: 2.78, 6: 2.57}.get(len(per_pad), 2.45)
-            print(f"RESULT {what:3} {c['name']:>24} over paddings: {m:+.3f} % +- "
-                  f"{t * sd / math.sqrt(len(per_pad)):.3f}, sd between paddings {sd:.3f}")
+            m, ci, sd = summary(per_pad)
+            print(f"RESULT {what:3} {c['name']:>24} over paddings: {m:+.3f} % +- {ci:.3f}, sd between paddings {sd:.3f}")
