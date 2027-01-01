@@ -92,6 +92,12 @@ void AccumulatorStack::pop() noexcept {
     size--;
 }
 
+// Looks up which rows of weights the last move changes. This is done in advance for every move,
+// because the search has to wait for the entry of the hash table anyway.
+void AccumulatorStack::find_rows() noexcept {
+    ThreatFeatureSet::find_rows(mut_latest().dirtyThreats);
+}
+
 void AccumulatorStack::evaluate(const Position&           pos,
                                 const FeatureTransformer& featureTransformer,
                                 // Silence spurious warning on GCC 10

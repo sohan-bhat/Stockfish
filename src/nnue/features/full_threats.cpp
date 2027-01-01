@@ -223,6 +223,9 @@ u32 row_number(u32 threat) {
 // What to change in a threat if the king of the perspective stands on the files a to d
 u32 mirror_of(Square ksq) { return OrientTBL[ksq] * (1 << 6 | 1); }
 
+// What to change in the number of a row for White with her king on the files e to h
+u32 turn_of(Color perspective, Square ksq) { return perspective ^ (OrientTBL[ksq] ? 2 : 0); }
+
 }  // namespace
 
 void FullThreats::list_active_rows(Color                   perspective,
@@ -270,6 +273,15 @@ void FullThreats::list_active_rows(Color                   perspective,
     }
 }
 
+void FullThreats::find_rows(DiffType& diff) {
+    for (auto& dirty : diff.list)
+    {
+        const u32 number = row_number(dirty.raw());
+
+        dirty = DirtyThreat(number | u32(dirty.add()) << 31);
+    }
+}
+
 // No branches but the loop itself: what is listed where is a surprise
 void FullThreats::list_changed_rows(Color                   perspective,
                                     Square                  ksq,
@@ -277,14 +289,14 @@ void FullThreats::list_changed_rows(Color                   perspective,
                                     const ThreatWeightType* weights,
                                     RowLists&               lists,
                                     bool                    takeBack) {
-    const u32 mirror = mirror_of(ksq);
+    const u32 turn = turn_of(perspective, ksq);
 
     for (const auto& dirty : diff.list)
     {
-        const u32 number = row_number(dirty.raw() ^ mirror);
+        const u32 number = dirty.raw() & 0x7fffffff;
 
-        lists.push(RowLists::fetched_row(weights, number / 4 ^ perspective),
-                   dirty.add() != takeBack, ~number >> 1 & 1);
+        lists.push(RowLists::fetched_row(weights, number / 4 ^ turn), dirty.add() != takeBack,
+                   ~number >> 1 & 1);
     }
 }
 

@@ -780,6 +780,7 @@ void Search::Worker::do_move(
 
     Dirties& dirties = accumulatorStack.push(pos);
     pos.do_move(move, givesCheck, dirties, &sharedHistory);
+    accumulatorStack.find_rows();
 
     ss.currentMove                   = move;
     ss.continuationHistory           = &continuationHistory[ss.inCheck][capture][pc][to];

@@ -111,6 +111,9 @@ class AccumulatorStack {
     Dirties& push(const Position& pos) noexcept;
     void     pop() noexcept;
 
+    // To be called right after a move is made
+    void find_rows() noexcept;
+
     void evaluate(const Position&           pos,
                   const FeatureTransformer& featureTransformer,
                   // Silence spurious warning on GCC 10
