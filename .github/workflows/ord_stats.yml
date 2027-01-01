@@ -1,0 +1,67 @@
+name: Order stats
+on:
+  push:
+    branches:
+      - ci-ord-stats
+
+permissions:
+  contents: read
+
+jobs:
+  stats:
+    name: stats ${{ matrix.nodes }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nodes: 150000
+            minutes: 20
+          - nodes: 1000000
+            minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build
+        working-directory: src
+        run: make -j4 build ARCH=x86-64-avx2 > build.log 2>&1 || { grep -E "error|Error" build.log | head -60; tail -30 build.log; exit 1; }
+      - name: The search must be unchanged
+        working-directory: src
+        run: |
+          mkdir -p /tmp/benchinst
+          INST_DIR=/tmp/benchinst ../tests/signature.sh 2828018
+          INST_DIR=/tmp/benchinst ./stockfish bench 2>&1 | tail -3
+          cat /tmp/benchinst/cnt_*.txt | grep -E "mismatch|nodes|repS|fh1" | head -20
+      - name: Tools
+        run: |
+          curl -sL -o book.zip https://github.com/official-stockfish/books/raw/master/UHO_Lichess_4852_v1.epd.zip
+          echo "4e298f11e8acfa106babe02968f2e61582145e7874c59284690b20b9650e0e07  book.zip" | sha256sum -c
+          unzip -q book.zip
+          curl -sL -o fc.tar https://github.com/Disservin/fastchess/releases/download/v1.8.3-alpha/fastchess-linux-x86-64.tar
+          echo "7ab4879eda78de88f210d87c04c65f9ea274d20e18d4f1745c6a3ddd8ef35d7e  fc.tar" | sha256sum -c
+          mkdir fc && tar -xf fc.tar -C fc && find fc -type f | head
+          cp "$(find fc -type f -name 'fastchess*' | head -1)" fastchess && chmod +x fastchess && ./fastchess -version
+      - name: Games with a node limit
+        run: |
+          mkdir -p /tmp/inst
+          export INST_DIR=/tmp/inst
+          timeout -s INT ${{ matrix.minutes }}m ./fastchess \
+            -engine cmd="$PWD/src/stockfish" name=a -engine cmd="$PWD/src/stockfish" name=b \
+            -each nodes=${{ matrix.nodes }} proto=uci option.Hash=64 option.Threads=1 \
+            -openings file=UHO_Lichess_4852_v1.epd format=epd order=random -srand 2027 \
+            -rounds 5000 -games 2 -repeat -concurrency 4 \
+            -resign movecount=3 score=600 -draw movenumber=34 movecount=8 score=20 \
+            -report penta=true -ratinginterval 50 > games.log 2>&1 || true
+          tail -25 games.log
+          ls -la /tmp/inst | head
+      - name: Report
+        if: always()
+        run: python3 ci/inst_report.py /tmp/inst
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: stats-${{ matrix.nodes }}
+          path: /tmp/inst
+          retention-days: 7
