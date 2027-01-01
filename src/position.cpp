@@ -887,7 +887,6 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     st->repWindow = std::min(st->repWindow + 1, MAX_HIST - 1);
 
     auto& dpps = dirties.dirtyPawnPairs;
-    auto& dts  = dirties.dirtyThreats;
     auto& dp   = dirties.dirtyPiece;
 
     dpps.before[WHITE] = pieces(WHITE, PAWN);
@@ -915,7 +914,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         assert(captured == make_piece(us, ROOK));
 
         Square rfrom, rto;
-        do_castling<true>(us, from, to, rfrom, rto, &dts, &dp);
+        do_castling<true>(us, from, to, rfrom, rto, &dp);
 
         k ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
         st->nonPawnKey[us] ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
@@ -940,7 +939,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
                 assert(piece_on(capsq) == make_piece(them, PAWN));
 
                 // Update board and piece lists in ep case, normal captures are updated later
-                remove_piece(capsq, &dts);
+                remove_piece(capsq);
             }
 
             st->pawnKey ^= Zobrist::psq[captured][capsq];
@@ -1077,15 +1076,15 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
         if (captured && m.type_of() != EN_PASSANT)
         {
-            remove_piece(from, &dts);
-            swap_piece(to, toPc, &dts);
+            remove_piece(from);
+            swap_piece(to, toPc);
         }
         else if (pc == toPc)
-            move_piece(from, to, &dts);
+            move_piece(from, to);
         else
         {
-            remove_piece(from, &dts);
-            put_piece(toPc, to, &dts);
+            remove_piece(from);
+            put_piece(toPc, to);
         }
     }
 
@@ -1520,7 +1519,6 @@ void Position::do_castling(Color                              us,
                            Square&                            to,
                            Square&                            rfrom,
                            Square&                            rto,
-                           DirtyThreats* const                dts,
                            [[maybe_unused]] DirtyPiece* const dp) {
 
     bool kingSide = to > from;
@@ -1539,10 +1537,55 @@ void Position::do_castling(Color                              us,
     }
 
     // Remove both pieces first since squares could overlap in Chess960
-    remove_piece(Do ? from : to, dts);
-    remove_piece(Do ? rfrom : rto, dts);
-    put_piece(make_piece(us, KING), Do ? to : from, dts);
-    put_piece(make_piece(us, ROOK), Do ? rto : rfrom, dts);
+    remove_piece(Do ? from : to);
+    remove_piece(Do ? rfrom : rto);
+    put_piece(make_piece(us, KING), Do ? to : from);
+    put_piece(make_piece(us, ROOK), Do ? rto : rfrom);
+}
+
+
+// Takes back what a move has changed on the board, and nothing else of the position
+void Position::take_back(const DirtyPiece& dp) {
+
+    if (dp.add_sq == SQ_NONE)
+        move_piece(dp.to, dp.from);
+    else
+    {
+        // Promotion or castling. Remove first, as squares could overlap in Chess960.
+        remove_piece(dp.add_sq);
+        if (dp.to != SQ_NONE)
+            remove_piece(dp.to);
+        put_piece(dp.pc, dp.from);
+    }
+
+    if (dp.remove_sq != SQ_NONE)
+        put_piece(dp.remove_pc, dp.remove_sq);
+}
+
+
+// Makes the changes of a move on the board again, and lists the threats that they change if
+// there is a list
+void Position::make_again(const DirtyPiece& dp, DirtyThreats* const dts) {
+
+    if (dp.add_sq == SQ_NONE && dp.remove_sq == SQ_NONE)
+        move_piece(dp.from, dp.to, dts);
+
+    else if (dp.add_sq == SQ_NONE && dp.remove_sq == dp.to)
+    {
+        remove_piece(dp.from, dts);
+        swap_piece(dp.to, dp.pc, dts);
+    }
+    else
+    {
+        // Promotion, en passant or castling
+        remove_piece(dp.from, dts);
+        if (dp.remove_sq != SQ_NONE)
+            remove_piece(dp.remove_sq, dts);
+        if (dp.to != SQ_NONE)
+            put_piece(dp.pc, dp.to, dts);
+        if (dp.add_sq != SQ_NONE)
+            put_piece(dp.add_pc, dp.add_sq, dts);
+    }
 }
 
 

@@ -143,6 +143,8 @@ class Position {
     void undo_move(Move m);
     void do_null_move();
     void undo_null_move();
+    void take_back(const DirtyPiece& dp);
+    void make_again(const DirtyPiece& dp, DirtyThreats* const dts);
 
     // Static Exchange Evaluation
     bool see_ge(Move m, int threshold = 0) const;
@@ -205,8 +207,7 @@ class Position {
                      Square&             to,
                      Square&             rfrom,
                      Square&             rto,
-                     DirtyThreats* const dts = nullptr,
-                     DirtyPiece* const   dp  = nullptr);
+                     DirtyPiece* const   dp = nullptr);
     template<bool AfterMove = false>
     Key adjust_key50(Key k) const;
 
@@ -518,10 +519,7 @@ inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
         update_piece_threats<true, false>(pc, s, dts);
 }
 
-inline void Position::do_move(Move m) {
-    new (&scratchDirties.dirtyThreats) DirtyThreats;
-    do_move(m, gives_check(m), scratchDirties);
-}
+inline void Position::do_move(Move m) { do_move(m, gives_check(m), scratchDirties); }
 
 }  // namespace Stockfish
 

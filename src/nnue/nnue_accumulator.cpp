@@ -92,6 +92,22 @@ void AccumulatorStack::pop() noexcept {
     size--;
 }
 
+// Lists the threats that the moves since the last computed state have changed. do_move() doesn't,
+// as half of the nodes never need it: they are left, or their evaluation is known, before that.
+void AccumulatorStack::list_threats(Position& pos) noexcept {
+    usize idx = size;
+
+    while (--idx > 0 && !accumulators[idx].computed())
+        pos.take_back(accumulators[idx].dirtyPiece);
+
+    while (++idx < size)
+    {
+        auto& dts = accumulators[idx].dirtyThreats;
+        pos.make_again(accumulators[idx].dirtyPiece, dts.listed ? nullptr : &dts);
+        dts.listed = true;
+    }
+}
+
 void AccumulatorStack::evaluate(const Position&           pos,
                                 const FeatureTransformer& featureTransformer,
                                 // Silence spurious warning on GCC 10

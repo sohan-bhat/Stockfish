@@ -345,6 +345,7 @@ using DirtyThreatList = ValueList<DirtyThreat, 96>;
 
 struct DirtyThreats {
     DirtyThreatList list;
+    bool            listed = false;  // see AccumulatorStack::list_threats()
 };
 
 struct DirtyPawnPairs {

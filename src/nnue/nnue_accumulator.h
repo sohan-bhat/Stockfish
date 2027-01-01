@@ -97,6 +97,7 @@ struct AccumulatorState: public Accumulator, Dirties {
 
     bool computed(Color perspective) const { return computedKey[perspective] == key; }
     void set_computed(Color perspective) { computedKey[perspective] = key; }
+    bool computed() const { return computed(WHITE) && computed(BLACK); }
 };
 
 class AccumulatorStack {
@@ -110,6 +111,7 @@ class AccumulatorStack {
     void     reset() noexcept;
     Dirties& push(const Position& pos) noexcept;
     void     pop() noexcept;
+    void     list_threats(Position& pos) noexcept;
 
     void evaluate(const Position&           pos,
                   const FeatureTransformer& featureTransformer,
