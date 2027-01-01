@@ -1369,17 +1369,33 @@ void update_piece_threats_on_mutate(
 
 #else
 
-inline void add_dirty_threat(DirtyThreats* const dts,
-                             bool                putPiece,
-                             Piece               pc,
-                             Piece               threatened,
-                             Square              s,
-                             Square              threatenedSq) {
-    dts->list.push_back({pc, threatened, s, threatenedSq, putPiece});
-}
-
 constexpr bool can_slider_threat(Piece pc, Piece slider) {
     return type_of(pc) != QUEEN || type_of(slider) == QUEEN;
+}
+
+// Lists the threats of a piece to those on the given squares, or theirs to the piece if Incoming.
+// How many there are is hard to predict, so they are written in pairs, and the first pair always.
+template<bool PutPiece, bool Incoming>
+void write_multiple_dirties(const std::array<Piece, SQUARE_NB>& board,
+                            Bitboard                            squares,
+                            Piece                               pc,
+                            Square                              s,
+                            DirtyThreats*                       dts) {
+    const DirtyThreat dt_template = Incoming ? DirtyThreat{NO_PIECE, pc, Square(0), s, PutPiece}
+                                             : DirtyThreat{pc, NO_PIECE, s, Square(0), PutPiece};
+    constexpr int     SqOffset = Incoming ? DirtyThreat::PcSqOffset : DirtyThreat::ThreatenedSqOffset;
+    constexpr int     PcOffset = Incoming ? DirtyThreat::PcOffset : DirtyThreat::ThreatenedPcOffset;
+
+    auto* write = dts->list.make_space(popcount(squares));
+
+    do
+        for (int i = 0; i < 2; ++i)
+        {
+            const Square sq = lsb(squares | SQ_H8);  // some square if there is none left
+            *write++        = dt_template.raw() | (sq << SqOffset) | (board[sq] << PcOffset);
+            squares &= squares - 1;
+        }
+    while (squares);
 }
 
 template<bool PutPiece, bool ComputeRay, class NoRaysContaining>
@@ -1395,7 +1411,11 @@ void Position::update_piece_threats(Piece               pc,
     const PieceType pt              = type_of(pc);
     const Bitboard  sliders = (pieces(BISHOP, QUEEN) & bAttacks) | (pieces(ROOK, QUEEN) & rAttacks);
 
-    auto process_sliders = [&](bool addDirectAttacks) {
+    // All bits set if the condition holds. The type of the piece is hard to predict, too.
+    const auto mask = [](bool b) { return -Bitboard(b); };
+
+    if constexpr (ComputeRay)
+    {
         const Bitboard noRaysContainingBB = [&] {
             if constexpr (std::is_same_v<NoRaysContaining, std::nullptr_t>)
                 return -1;
@@ -1406,72 +1426,41 @@ void Position::update_piece_threats(Piece               pc,
         Bitboard b = sliders;
         while (b)
         {
-            Square sliderSq = pop_lsb(b);
-            Piece  slider   = piece_on(sliderSq);
-
-            const Bitboard ray        = ray_pass_bb(sliderSq, s);
-            const Bitboard discovered = ray & sliderAttacks & occupiedNoK;
+            const Square   sliderSq     = pop_lsb(b);
+            const Piece    slider       = piece_on(sliderSq);
+            const Bitboard ray          = ray_pass_bb(sliderSq, s);
+            const Bitboard discovered   = ray & sliderAttacks & occupiedNoK;
+            const Square   threatenedSq = lsb(discovered | SQ_H8);
+            const Piece    threatenedPc = piece_on(threatenedSq);
 
             assert(!more_than_one(discovered));
-            if (discovered && (ray & noRaysContainingBB) != noRaysContainingBB)
-            {
-                const Square threatenedSq = lsb(discovered);
-                const Piece  threatenedPc = piece_on(threatenedSq);
-                if (can_slider_threat(threatenedPc, slider))
-                    add_dirty_threat(dts, !PutPiece, slider, threatenedPc, sliderSq, threatenedSq);
-            }
 
-            if (addDirectAttacks && can_slider_threat(pc, slider))
-                add_dirty_threat(dts, PutPiece, slider, pc, sliderSq, s);
+            const bool valid = bool(discovered) & ((ray & noRaysContainingBB) != noRaysContainingBB)
+                             & can_slider_threat(threatenedPc, slider);
+
+            *dts->list.make_space(valid) = {slider, threatenedPc, sliderSq, threatenedSq,
+                                            !PutPiece};
         }
-    };
+    }
 
     // Kings emit no direct threats
     if (pt == KING)
-    {
-        if constexpr (ComputeRay)
-            process_sliders(false);
         return;
-    }
 
-    const Bitboard threatTargets = pt == PAWN                 ? pieces(KNIGHT, ROOK)
-                                 : pt == BISHOP || pt == ROOK ? pieces(PAWN, KNIGHT, BISHOP, ROOK)
-                                                              : occupiedNoK;
-    Bitboard       threatened    = (pt == BISHOP  ? bAttacks
-                                    : pt == ROOK  ? rAttacks
-                                    : pt == QUEEN ? sliderAttacks
-                                                  : attacks_bb(pt, s, color_of(pc)))
-                        & threatTargets;
-    Bitboard incomingThreats = attacks_bb(KNIGHT, s) & pieces(KNIGHT);
+    const Bitboard threatTargets =
+      occupiedNoK & ~(pieces(QUEEN) & mask(pt == PAWN || pt == BISHOP || pt == ROOK))
+      & ~(pieces(PAWN, BISHOP) & mask(pt == PAWN));
+    const Bitboard threatened =
+      attacks_bb(pt, s, color_of(pc)) & (sliderAttacks | mask(pt <= KNIGHT)) & threatTargets;
 
-    if (pt == KNIGHT || pt == ROOK)
-        incomingThreats |= (attacks_bb(PAWN, s, WHITE) & pieces(BLACK, PAWN))
+    const Bitboard pawns = (attacks_bb(PAWN, s, WHITE) & pieces(BLACK, PAWN))
                          | (attacks_bb(PAWN, s, BLACK) & pieces(WHITE, PAWN));
+    const Bitboard incomingThreats = (attacks_bb(KNIGHT, s) & pieces(KNIGHT))
+                                   | (pawns & mask(pt == KNIGHT || pt == ROOK))
+                                   | (sliders & (pieces(QUEEN) | mask(pt != QUEEN)));
 
-    while (threatened)
-    {
-        Square threatenedSq = pop_lsb(threatened);
-        Piece  threatenedPc = piece_on(threatenedSq);
-        assert(threatenedSq != s);
-        assert(threatenedPc != NO_PIECE);
-
-        add_dirty_threat(dts, PutPiece, pc, threatenedPc, s, threatenedSq);
-    }
-
-    if constexpr (ComputeRay)
-        process_sliders(true);
-    else
-        incomingThreats |= pt == QUEEN ? sliders & pieces(QUEEN) : sliders;
-
-    while (incomingThreats)
-    {
-        Square srcSq = pop_lsb(incomingThreats);
-        Piece  srcPc = piece_on(srcSq);
-        assert(srcSq != s);
-        assert(srcPc != NO_PIECE);
-
-        add_dirty_threat(dts, PutPiece, srcPc, pc, srcSq, s);
-    }
+    write_multiple_dirties<PutPiece, false>(board, threatened, pc, s, dts);
+    write_multiple_dirties<PutPiece, true>(board, incomingThreats, pc, s, dts);
 }
 
 #endif
