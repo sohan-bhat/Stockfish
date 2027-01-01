@@ -91,7 +91,7 @@ constexpr u64 NODES_LIMIT_OUTPUT = 10'000'000;
 constexpr int SEARCHEDLIST_CAPACITY = 32;
 
 // Data collection only. Every record has REC numbers of 16 bits.
-constexpr int REC  = 80;
+constexpr int REC  = 96;
 constexpr int NONE = -32000;
 struct ProbeLog {
     FILE* f = nullptr;
@@ -942,9 +942,13 @@ Value Search::Worker::search(
     const bool  priorCapture   = pos.captured_piece();
     const Move  excludedMove   = ss->excludedMove;
     const int   priorReduction = (ss - 1)->reduction;
+    const int   priorR         = (ss - 1)->lmrR;
+    const u64   nodesAtEntry   = nodes;
+    int         lmrHigh        = 0;
 
     const Square prevSq = (ss - 1)->currentMove.is_ok() ? (ss - 1)->currentMove.to_sq() : SQ_NONE;
     (ss - 1)->reduction = 0;
+    (ss - 1)->lmrR      = 0;
     ss->statScore       = 0;
     (ss + 2)->cutoffCnt = 0;
     (ss + 1)->priorNMPFailHigh = 0;
@@ -1489,10 +1493,12 @@ moves_loop:  // When in check, search starts here
             r += 958;
 
         const bool lmpNow = lmpSeen && !capture;
+        const u64  dice   = prng();
+        const bool rare   = openNode && ((dice >> 8) & (depth == 1 ? 127 : depth == 2 ? 63 : 31)) == 0;
 
-        if (openNode && moveCount > 1 && depth <= 14 && bestValue != -VALUE_INFINITE
-            && !is_loss(bestValue) && !is_decisive(alpha) && pos.non_pawn_material(us)
-            && (prng() & (depth == 1 ? 127 : depth == 2 ? 63 : 31)) == 0)
+        if (!inProbe && !rootNode && !excludedMove && moveCount > 1 && depth <= 14
+            && bestValue != -VALUE_INFINITE && !is_loss(bestValue) && !is_decisive(alpha)
+            && pos.non_pawn_material(us) && ((dice & 63) == 0 || rare))
         {
             i16 x[REC] = {};
             fill_node(x, 1);
@@ -1590,46 +1596,85 @@ moves_loop:  // When in check, search starts here
               std::max(1, nd + std::min(-fr / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
             x[61] = i16(d);
             x[62] = i16(nd);
-            x[63] = x[64] = i16(NONE);
+            x[63] = x[64] = x[81] = i16(NONE);
+            x[80] = (dice >> 20) & 1;
+            x[78] = i16(lmrHigh);
+            x[79] = lg(nodes - nodesAtEntry);
+            x[89] = c16(priorR);
 
-            inProbe          = true;
-            const Stack s0 = *ss, s1 = *(ss + 1);
-            const u64   before = nodes;
-            do_move(pos, move, givesCheck, capture, *ss);
-
-            auto child = [&](Depth cd, bool cn) {
-                const u64 b   = nodes;
-                ss->reduction = cn && cd < nd ? nd - cd : 0;
-                Value v       = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, cd, cn);
-                ss->reduction  = 0;
-                ss->evalRecord = s0.evalRecord;
-                return std::pair<Value, u64>(v, nodes - b);
-            };
-            if (d < nd)
+            // Does the move attack a piece of higher value?
             {
-                if (d > 1)
-                {
-                    auto [v, n] = child(d - 1, true);
-                    x[63]       = c16(v - alpha);
-                    x[66]       = lg(n);
-                }
-                auto [v, n] = child(d, true);
-                x[64]       = c16(v - alpha);
-                x[67]       = lg(n);
+                const Bitboard them = pos.pieces(~us);
+                const Bitboard att  = pt == PAWN ? Attacks::attacks_bb(PAWN, to, us)
+                                                 : Attacks::attacks_bb(pt, to, pos.pieces() ^ move.from_sq());
+                const Bitboard prey = pt == PAWN ? pos.pieces(KNIGHT, BISHOP) | pos.pieces(ROOK, QUEEN)
+                                    : pt == KNIGHT || pt == BISHOP ? pos.pieces(ROOK, QUEEN)
+                                    : pt == ROOK                   ? pos.pieces(QUEEN)
+                                                                   : Bitboard(0);
+                x[88] = bool(att & them & prey);
             }
-            auto [vf, nf] = child(nd, !cutNode);
-            x[65]         = c16(vf - alpha);
-            x[68]         = lg(nf);
-            x[73]         = (ss + 1)->inCheck || !is_valid((ss + 1)->staticEval)
-                            ? i16(NONE)
-                            : c16(-(ss + 1)->staticEval - alpha);
-            undo_move(pos, move);
-            nodes     = before;
-            *ss       = s0;
-            *(ss + 1) = s1;
-            inProbe   = false;
-            if (!threads.stop.load(std::memory_order_relaxed))
-                probeLog.write(x);
+
+            // Reduced moves are sampled from all nodes, the others only from the open ones
+            const bool reduced = flags == 0 && depth >= 3;
+            if (reduced ? (dice & 63) == 0 : rare)
+            {
+                inProbe          = true;
+                const Stack s0 = *ss, s1 = *(ss + 1);
+                const u64   before = nodes;
+                do_move(pos, move, givesCheck, capture, *ss);
+
+                {
+                    auto [ch, cd, cw] = tt.probe(pos.key());
+                    x[83]             = ch ? i16(cd.bound) : i16(-1);
+                    x[84]             = ch && cd.depth > 0 ? i16(cd.depth - d) : i16(-99);
+                    const Value cv    = ch ? value_from_tt(cd.value, ss->ply + 1, pos.rule50_count()) : VALUE_NONE;
+                    x[85]             = is_valid(cv) ? c16(-cv - alpha) : i16(NONE);
+                    x[86]             = ch && cd.is_pv;
+                    x[87]             = ch && cd.move ? 1 + pos.capture_stage(cd.move) : 0;
+                }
+
+                auto child = [&](Depth cd, bool cn) {
+                    const u64 b    = nodes;
+                    ss->reduction  = cn && cd < nd ? nd - cd : 0;
+                    ss->lmrR       = cn && cd < nd ? fr + (d - cd) * 1024 : 0;
+                    Value v        = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, cd, cn);
+                    ss->reduction  = 0;
+                    ss->lmrR       = 0;
+                    ss->evalRecord = s0.evalRecord;
+                    return std::pair<Value, u64>(v, nodes - b);
+                };
+                if (d <= nd)
+                {
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        const bool shallow = (k == 0) != bool(x[80]);
+                        if (shallow && d == 1)
+                            continue;
+                        auto [v, n]             = child(d - shallow, true);
+                        x[shallow ? 63 : 64] = c16(v - alpha);
+                        x[shallow ? 66 : 67] = lg(n);
+                    }
+                    if (d < nd)
+                    {
+                        auto [v, n] = child(d + 1, true);
+                        x[81]       = c16(v - alpha);
+                        x[82]       = lg(n);
+                    }
+                }
+                auto [vf, nf] = child(nd, !cutNode);
+                x[65]         = c16(vf - alpha);
+                x[68]         = lg(nf);
+                x[73]         = (ss + 1)->inCheck || !is_valid((ss + 1)->staticEval)
+                                ? i16(NONE)
+                                : c16(-(ss + 1)->staticEval - alpha);
+                undo_move(pos, move);
+                nodes     = before;
+                *ss       = s0;
+                *(ss + 1) = s1;
+                inProbe   = false;
+                if (!threads.stop.load(std::memory_order_relaxed))
+                    probeLog.write(x);
+            }
         }
 
         // Step 15. Pruning at shallow depths.
@@ -1859,8 +1904,11 @@ moves_loop:  // When in check, search starts here
               std::max(1, newDepth + std::min(-r / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
 
             ss->reduction = newDepth - d;
+            ss->lmrR      = r;
             value         = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d, true);
             ss->reduction = 0;
+            ss->lmrR      = 0;
+            const bool lmrWasHigh = value > alpha;
 
             // Do a full-depth search when reduced LMR search fails high
             // (*Scaler) Shallower searches here don't scale well
@@ -1879,6 +1927,7 @@ moves_loop:  // When in check, search starts here
                 // Post LMR continuation history updates
                 update_continuation_histories(ss, movedPiece, move.to_sq(), 1305);
             }
+            lmrHigh += lmrWasHigh && value <= alpha;
         }
 
         // Step 19. Full-depth search when LMR is skipped

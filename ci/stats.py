@@ -1,19 +1,26 @@
 import glob, sys
 import numpy as np
 
-REC = 80
-take = int(sys.argv[1])
+REC = 96
+reduced, other = int(sys.argv[1]), int(sys.argv[2])
 a = [np.fromfile(f, dtype=np.int16) for f in sorted(glob.glob("probe_*.bin"))]
-a = np.concatenate([x[: len(x) // REC * REC].reshape(-1, REC) for x in a])
-print("RESULT records", len(a))
+a = [x[: len(x) // REC * REC].reshape(-1, REC) for x in a]
+n = sum(len(x) for x in a)
+print("RESULT records", n)
+t = np.concatenate([x[:, 0] for x in a])
+dep = np.concatenate([x[:, 1] for x in a])
+fl = np.concatenate([x[:, 57] for x in a])
+red = (t == 1) & (fl == 0) & (dep >= 3)
 rng = np.random.default_rng(1)
-out = []
-for t, name in ((1, "moves"), (2, "futility"), (3, "depth"), (5, "razor")):
-    b = a[a[:, 0] == t]
-    print("RESULT", name, len(b), "by depth", np.bincount(b[:, 1], minlength=16)[:16].tolist())
-    print("RESULT", name, "fail high", float((b[:, 65] > 0).mean()) if t != 3 else float((b[:, 65] >= 0).mean()),
-          "nodes of probes", float((2.0 ** (b[:, 68] / 16)).sum()))
-    if len(b) > take:
-        b = b[np.sort(rng.choice(len(b), take, replace=False))]
-    out.append(b)
-np.concatenate(out).tofile("sample.bin")
+keep = np.zeros(n, bool)
+for name, m, take in (("reduced moves", red, reduced), ("other moves", (t == 1) & ~red, other),
+                      ("futility", t == 2, other), ("depth", t == 3, other), ("razor", t == 5, other)):
+    i = np.flatnonzero(m)
+    k = min(take, len(i))
+    print("RESULT", name, len(i), "kept", k, "by depth", np.bincount(dep[i], minlength=16)[:16].tolist())
+    keep[rng.choice(i, k, replace=False)] = True
+with open("sample.bin", "wb") as f:
+    o = 0
+    for x in a:
+        x[keep[o:o + len(x)]].tofile(f)
+        o += len(x)

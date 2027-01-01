@@ -102,6 +102,7 @@ struct Stack {
     bool                      followPV;
     int                       cutoffCnt;
     int                       reduction;
+    int                       lmrR;
     int                       priorNMPFailHigh;
     Value                     evalRecord;
 };

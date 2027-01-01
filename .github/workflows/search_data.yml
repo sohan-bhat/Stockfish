@@ -11,15 +11,16 @@ jobs:
   data:
     name: data ${{ matrix.seed }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        seed: [1]
+        seed: [2]
     env:
-      MINUTES: 6
+      MINUTES: 9
       NODES: 250000
-      TAKE: 1000000
+      REDUCED: 5000000
+      OTHER: 1000000
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -45,7 +46,7 @@ jobs:
       - name: Count
         run: |
           pip install -q numpy
-          python3 ci/stats.py $TAKE
+          python3 ci/stats.py $REDUCED $OTHER
           xz -T4 -3 sample.bin
           ls -la sample.bin.xz
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
