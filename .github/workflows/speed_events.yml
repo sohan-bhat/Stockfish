@@ -1,0 +1,35 @@
+name: Speed events
+on:
+  push:
+    branches:
+      - ci-speed-work
+    paths:
+      - .github/workflows/speed_events.yml
+      - .github/speed/events.sh
+
+permissions:
+  contents: read
+
+jobs:
+  events:
+    name: events ${{ matrix.comp }} ${{ matrix.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        comp: [gcc]
+        n: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Events
+        run: bash .github/speed/events.sh ${{ matrix.comp }} "$GITHUB_WORKSPACE/out"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: events-${{ matrix.comp }}-${{ matrix.n }}
+          path: out
+          retention-days: 5

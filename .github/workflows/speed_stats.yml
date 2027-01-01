@@ -1,0 +1,30 @@
+name: Speed counters
+on:
+  push:
+    branches:
+      - ci-speed-work
+    paths:
+      - .github/workflows/speed_stats.yml
+      - .github/speed/stats.patch
+
+permissions:
+  contents: read
+
+jobs:
+  stats:
+    name: counters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Count
+        run: |
+          lscpu | grep "Model name"
+          git apply .github/speed/stats.patch
+          cd src
+          make -j4 build ARCH=x86-64-avx2 COMP=gcc > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          ./stockfish bench > /dev/null 2> stats.txt
+          grep -E "STAT|Nodes searched" stats.txt | sed 's/^/RESULT /'
