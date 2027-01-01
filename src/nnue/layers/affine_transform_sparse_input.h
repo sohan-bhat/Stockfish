@@ -247,6 +247,17 @@ class AffineTransformSparseInput {
     #else
         static_assert(InputDimensions % 256 == 0);
 
+        // Request all the weights before the slow loop over them begins. About 200 cache lines are
+        // needed, and those of the rarely active inputs are not in the L2 cache.
+        for (IndexType k = 0; k < InputDimensions / 256; ++k)
+            for (u64 bits = load_as<u64>(nnzInfo.bitset + k * 8); bits;)
+            {
+                const i8* col =
+                  &weights_cp[(k * 64 + isize(pop_lsb(bits))) * OutputDimensions * ChunkSize];
+                UNROLLED_FOR (usize b = 0; b < OutputDimensions * ChunkSize; b += CacheLineSize)
+                    prefetch(col + b);
+            }
+
         for (IndexType k = 0; k < InputDimensions / 256; ++k)
         {
             u64   bits = load_as<u64>(nnzInfo.bitset + k * 8);
