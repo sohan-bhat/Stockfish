@@ -155,6 +155,9 @@ class Position {
     Key pawn_key() const;
     Key minor_piece_key() const;
     Key non_pawn_key(Color c) const;
+    Key diff_key(int n) const {
+        return st->key ^ stateInfos[(int(stateIdx) - n) & (MAX_HIST - 1)].key;
+    }
 
     // Other properties of the position
     Color side_to_move() const;

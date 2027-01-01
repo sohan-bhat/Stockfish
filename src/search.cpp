@@ -49,6 +49,7 @@
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
+#include "inst.h"
 
 namespace Stockfish {
 
@@ -776,6 +777,9 @@ void Search::Worker::do_move(
     if (capture)
         ss.captureEntry = &capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
 
+    const Bitboard instT = pos.threats_by(ALL_PIECES);
+    ss.instFlags         = bool(instT & move.from_sq()) + 2 * bool(instT & to);
+
     ++nodes;
 
     Dirties& dirties = accumulatorStack.push(pos);
@@ -788,6 +792,7 @@ void Search::Worker::do_move(
 
 void Search::Worker::do_null_move(Position& pos, Stack* const ss) {
     pos.do_null_move();
+    ss->instFlags                     = 0;
     ss->currentMove                   = Move::null();
     ss->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
     ss->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
@@ -803,6 +808,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    Inst::clear();
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -849,9 +855,18 @@ Value Search::Worker::search(
     assert(0 < depth && depth < MAX_PLY);
     assert(!(PvNode && cutNode));
 
+    ++Inst::nodesS[Inst::bucket(depth)];
+
     // Check if we have an upcoming move that draws by repetition
     if (!rootNode && alpha < VALUE_DRAW && pos.upcoming_repetition(ss->ply))
     {
+        if (ss->excludedMove)
+            ++Inst::repX;
+        else if (pos.checkers())
+            ++Inst::repS[Inst::bucket(depth)][0];
+        else
+            Inst::repetition(*this, pos, ss, depth, evaluate(pos));
+
         alpha = value_draw(nodes);
         if (alpha >= beta)
             return alpha;
@@ -866,6 +881,9 @@ Value Search::Worker::search(
 
     SearchedList capturesSearched;
     SearchedList quietsSearched;
+    SearchedList pcLow, pcMid;
+    bool         pcRan    = false;
+    int          instCaps = 0, instQuiets = 0, instBad = 0;
 
     // Step 1. Initialize node
     ss->inCheck   = pos.checkers();
@@ -953,6 +971,8 @@ Value Search::Worker::search(
         if (!ttHit)
             ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Move::none(),
                            unadjustedStaticEval, tt.generation());
+
+        Inst::enter(*this, pos, ss, unadjustedStaticEval, eval);
     }
 
     // Set up the improving flag, which is true if current static evaluation is
@@ -1087,6 +1107,7 @@ Value Search::Worker::search(
     if ((ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && !priorCapture)
     {
         int evalDiff = std::clamp(-staticEvalDiff, -191, 177) + 60;
+        ++Inst::evd[ttHit][Inst::bucket(depth)];
         mainHistory[~us][(ss - 1)->currentMove.raw()] << evalDiff * 10;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN
             && (ss - 1)->currentMove.type_of() != PROMOTION)
@@ -1192,6 +1213,7 @@ Value Search::Worker::search(
 
         MovePicker mp(pos, ttData.move, probCutBeta - ss->staticEval, &captureHistory);
         Depth      probCutDepth = depth - (improving ? 5 : 3);
+        pcRan                   = true;
 
         while ((move = mp.next_move()) != Move::none())
         {
@@ -1212,6 +1234,9 @@ Value Search::Worker::search(
                                        !cutNode);
 
             undo_move(pos, move);
+
+            if (value < probCutBeta && pcLow.size() < 30 && pcMid.size() < 30)
+                (value < beta ? pcLow : pcMid).push_back(move);
 
             if (value >= probCutBeta)
             {
@@ -1405,6 +1430,9 @@ moves_loop:  // When in check, search starts here
             {
                 ttMoveHistory << -396 - 102 * depth;
 
+                if (!ss->inCheck)
+                    Inst::multicut(*this, pos, ss, value);
+
                 if (!ss->inCheck && value > ss->staticEval)
                 {
                     const int bonus = std::min((value - ss->staticEval) * 755 / 1024, 274);
@@ -1567,6 +1595,28 @@ moves_loop:  // When in check, search starts here
         if (threads.stop.load(std::memory_order_relaxed))
             return VALUE_ZERO;
 
+        if (!PvNode && !excludedMove && !ss->inCheck && move != ttData.move)
+        {
+            const int  db   = Inst::bucket(depth);
+            const bool ttQ  = ttData.move && !ttCapture;
+            const auto has  = [&](const SearchedList& l) { return std::count(l.begin(), l.end(), move) > 0; };
+            const auto note = [&](int cat, int ix) {
+                ++Inst::mv[cat][std::min(ix, 7)][db][0];
+                Inst::mv[cat][std::min(ix, 7)][db][1] += value >= beta;
+            };
+            if (capture && !instQuiets)
+            {
+                ++instCaps;
+                note(ttQ ? 0 : 1, instCaps);
+                if (pcRan)
+                    note(has(pcLow) ? 4 : has(pcMid) ? 5 : 6, instCaps);
+            }
+            else if (!capture)
+                note(ttQ ? 2 : 3, ++instQuiets);
+            else
+                note(7, ++instBad);
+        }
+
         if (rootNode)
         {
             RootMove& rm = *std::find(rootMoves.begin(), rootMoves.end(), move);
@@ -1623,6 +1673,9 @@ moves_loop:  // When in check, search starts here
                 {
                     // (*Scaler) Infrequent and small updates scale well
                     ss->cutoffCnt += (extension < 2) || PvNode;
+                    ++Inst::fh[!capture][Inst::bucket(depth)];
+                    Inst::fh1[!capture][Inst::bucket(depth)] += moveCount == 1;
+                    Inst::fhIdx[!capture][Inst::bucket(depth)] += moveCount;
                     break;  // Fail high
                 }
             }
@@ -1674,6 +1727,7 @@ moves_loop:  // When in check, search starts here
         // scaledBonus ranges from 0 to roughly 2.3M, overflows happen for
         // multipliers larger than 900
         const int scaledBonus = std::min(148 * depth - 83, 1217) * bonusScale;
+        ++Inst::flb[bool(scaledBonus)][PvNode ? 2 : cutNode][Inst::bucket(depth)];
 
         // Without a bonus only the entry with the constant of its own changes. The others stay as
         // they are, and what is not written stays in the caches of the other threads.
@@ -1722,6 +1776,14 @@ moves_loop:  // When in check, search starts here
                        moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
                        unadjustedStaticEval, tt.generation());
 
+    if (!ss->inCheck)
+    {
+        if (!excludedMove && moveCount)
+            Inst::compare(ss, bestValue, bestValue >= beta ? 1 : PvNode && bestMove ? 3 : 2,
+                          bestMove && pos.capture(bestMove), beta, depth);
+        Inst::learn(*this, pos, ss, bestMove, bestValue, depth);
+    }
+
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
     if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
@@ -1752,9 +1814,12 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
 
+    ++Inst::nodesQ;
+
     // Check if we have an upcoming move that draws by repetition
     if (alpha < VALUE_DRAW && pos.upcoming_repetition(ss->ply))
     {
+        ++Inst::repQ[bool(pos.checkers())];
         alpha = value_draw(nodes);
         if (alpha >= beta)
             return alpha;
@@ -1845,6 +1910,27 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     // quiescence search: captures, or evasions only when in check.
     MovePicker mp(pos, ttData.move, DEPTH_QS, &mainHistory, &lowPlyHistory, &captureHistory,
                   contHist, &sharedHistory, ss->ply);
+
+    if (!ss->inCheck)
+    {
+        ++Inst::qs[0];
+        if (ttData.move && !pos.capture_stage(ttData.move) && pos.legal(ttData.move))
+        {
+            ++Inst::qs[1];
+            if (ttData.bound & BOUND_LOWER)
+            {
+                ++Inst::qs[2];
+                Inst::qs[3] += ttData.depth > DEPTH_QS;
+                Inst::qs[4] += PvNode;
+                const int gap = std::clamp(int(beta - bestValue), 0, 1000);
+                Inst::qs[5] += gap;
+                Inst::qs[6] += gap < 30;
+                Inst::qs[7] += gap < 100;
+                Inst::qs[8] += ttData.depth >= 1;
+                Inst::qs[9] += ttData.depth >= 3;
+            }
+        }
+    }
 
     // Step 5. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -2085,6 +2171,20 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 
     int positiveCount = 0;
 
+    double iS = 0;
+    int    iN = 0;
+    for (const auto [i, weight] : conthist_bonuses)
+    {
+        if (ss->inCheck && i > 2)
+            break;
+        if ((ss - i)->currentMove.is_ok())
+        {
+            iS += int((*(ss - i)->continuationHistory)[pc][to]);
+            ++iN;
+        }
+    }
+    const double iM = iN ? iS / iN : 0;
+
     for (const auto [i, weight] : conthist_bonuses)
     {
         // Only update the first 2 continuation histories if we are in check
@@ -2099,6 +2199,21 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 
             // Scale up the update for consistently positive history
             const int multiplier = 96 + 5 * positiveCount;
+            {
+                const int    sl = i == 6 ? 4 : i - 1;
+                auto&        g  = Inst::gr[sl];
+                const double c  = int(historyEntry);
+                const double b  = std::abs(bonus * weight * multiplier / 65536 + 73 * (i < 2));
+                g.n += 1;
+                g.c += std::abs(c);
+                g.m += std::abs(iM);
+                g.cm += std::abs(c - iM);
+                g.bc += b * std::abs(c);
+                g.bm += b * std::abs(iM);
+                g.b += b;
+                g.opp += c * iM < 0;
+                ++Inst::chH[sl][std::min(int(std::abs(c)) / 1000, 31)];
+            }
             historyEntry << bonus * weight * multiplier / 65536 + 73 * (i < 2);
         }
     }
@@ -2110,6 +2225,24 @@ void update_quiet_histories(
   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus) {
 
     Color us = pos.side_to_move();
+    {
+        auto&        q  = Inst::qu;
+        const Piece  pc = pos.moved_piece(move);
+        const Square to = move.to_sq();
+        const double mn = int(workerThread.mainHistory[us][move.raw()]);
+        const double pw = int(workerThread.sharedHistory.pawn_entry(pos)[pc][to]);
+        double       cs = 0;
+        for (int i : {1, 2, 3, 4, 6})
+            cs += int((*(ss - i)->continuationHistory)[pc][to]);
+        q.n += 1;
+        q.mn += std::abs(mn);
+        q.pw += std::abs(pw);
+        q.bo += std::abs(bonus);
+        q.cs += std::abs(cs);
+        q.agreeP += mn * pw > 0;
+        q.agreeC += mn * cs > 0;
+        q.big += bonus > 0;
+    }
     workerThread.mainHistory[us][move.raw()] << bonus;  // Untuned to prevent duplicate effort
 
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
