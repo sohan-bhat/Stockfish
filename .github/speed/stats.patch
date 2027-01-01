@@ -1,0 +1,367 @@
+diff --git a/src/movepick.cpp b/src/movepick.cpp
+index a3df6665..6f3d09cc 100644
+--- a/src/movepick.cpp
++++ b/src/movepick.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "movepick.h"
++#include "stats.h"
+ 
+ #include <algorithm>  // IWYU pragma: keep
+ #include <array>
+diff --git a/src/nnue/nnue_accumulator.cpp b/src/nnue/nnue_accumulator.cpp
+index 160c45b5..517c48e5 100644
+--- a/src/nnue/nnue_accumulator.cpp
++++ b/src/nnue/nnue_accumulator.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "nnue_accumulator.h"
++#include "../stats.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -80,6 +81,13 @@ void AccumulatorStack::reset() noexcept {
+ Dirties& AccumulatorStack::push(const Position& pos) noexcept {
+     assert(size < MaxSize);
+     auto& st       = accumulators[size];
++    STAT_C("push");
++    if (!accumulators[size - 1].statUsed)
++    {
++        accumulators[size - 1].statUsed = true;
++        STAT_C("push: parent had pending threats");
++    }
++    st.statUsed = false;
+     st.blockBefore = PSQFeatureSet::block_state(pos);
+     new (&st.dirtyThreats) DirtyThreats;
+     new (&st.dirtyPawnPairs) DirtyPawnPairs;
+@@ -98,6 +106,17 @@ void AccumulatorStack::evaluate(const Position&           pos,
+                                 [[maybe_unused]] AccumulatorCaches& cache) noexcept {
+     const usize last_white = find_last_usable_accumulator(WHITE, pos);
+     const usize last_black = find_last_usable_accumulator(BLACK, pos);
++    STAT_C("accumulator evaluate");
++    STAT_H("steps back white", size - 1 - last_white);
++    STAT_H("steps back black", size - 1 - last_black);
++    if (!latest().statUsed)
++    {
++        latest().statUsed = true;
++        if (latest().computed(WHITE) && latest().computed(BLACK))
++            STAT_C("evaluate: latest already computed, threats not needed");
++        else
++            STAT_C("evaluate: latest needs its threats");
++    }
+ 
+     if (accumulators[last_white].computed(WHITE) && accumulators[last_black].computed(BLACK))
+         forward_update_incremental_both(pos, featureTransformer, last_white, last_black);
+@@ -120,6 +139,7 @@ void AccumulatorStack::evaluate_side(Color                     perspective,
+ 
+     else
+     {
++        STAT_C("refresh");
+         update_accumulator_refresh_cache(perspective, featureTransformer, pos, mut_latest(), cache);
+         backward_update_incremental(perspective, pos, featureTransformer, last_usable_accum);
+     }
+@@ -497,6 +517,37 @@ sf_never_inline void update_accumulator(const i16* from, i16* to, RowLists& list
+     count += count & 1;
+ 
+     const i32* signs = &RowSigns[MaxRows - removed];
++    {
++        int real = int(lists.added - rows), added = real - removed;
++        STAT_H("rows per update", real);
++        STAT_H("removed rows per update", removed);
++        STAT_H("added rows per update", added);
++        int nr = 0, na = 0;
++        int tn[8][2] = {};
++        for (int i = 0; i < real; ++i)
++        {
++            const auto& m = SfStats::get().row(reinterpret_cast<const signed char*>(rows[i]));
++            int all = 0;
++            for (int t = 0; t < 8; ++t)
++            {
++                all = std::max(all, int(m[t]));
++                STAT_C(m[t] <= 31 ? "tile max<=31" : m[t] <= 63 ? "tile max<=63" : "tile wide");
++                tn[t][i >= removed] += m[t] <= 63;
++            }
++            STAT_H("row max by access", all);
++            STAT_C(all <= 31 ? "row max<=31" : all <= 63 ? "row max<=63" : "row wide");
++            (i < removed ? nr : na) += all <= 63;
++        }
++        STAT_N("row pairs now", count / 2);
++        STAT_N("row narrow same sign pairs", nr / 2 + na / 2);
++        STAT_N("row pairs with narrow fusing", (removed - nr + nr / 2 + nr % 2 + added - na + na / 2 + na % 2 + 1) / 2);
++        for (int t = 0; t < 8; ++t)
++        {
++            STAT_N("tile pairs now", count / 2);
++            STAT_N("tile pairs with narrow fusing",
++                   (removed - tn[t][0] + (tn[t][0] + 1) / 2 + added - tn[t][1] + (tn[t][1] + 1) / 2 + 1) / 2);
++        }
++    }
+ 
+     // Takes back what the offsets of 128 of all rows add up to
+     const vec_t offset = vec_set_16(i16(128 * (2 * removed - count)));
+@@ -544,6 +595,7 @@ void update_accumulator_incremental(Color                     perspective,
+     assert(!target_state.computed(perspective));
+ 
+     const Dirties& dirties    = Forward ? target_state : computed;
++    STAT_C(Forward ? "update one side forward" : "update one side backward");
+     const auto*    psqWeights = featureTransformer.psq_weights(psqBlock);
+     const auto*    thrWeights = featureTransformer.threatAndPpWeights.data();
+ 
+@@ -579,6 +631,7 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
+ 
+     const auto* thrWeights = featureTransformer.threatAndPpWeights.data();
+     RowLists    lists;
++    STAT_C("update both");
+ 
+     // RowLists::turn() works on the addresses
+     assert(reinterpret_cast<std::uintptr_t>(thrWeights) % (4 * RowLists::RowSize) == 0);
+@@ -844,6 +897,7 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
+         forward_update_incremental(perspective, oldKsq, oldBlock, featureTransformer, begin, idx);
+     }
+ 
++    STAT_C("hybrid update");
+     auto     pieces  = pos.piece_array();
+     Bitboard pieceBB = pos.pieces();
+ 
+diff --git a/src/nnue/nnue_accumulator.h b/src/nnue/nnue_accumulator.h
+index f927da13..3029b5b5 100644
+--- a/src/nnue/nnue_accumulator.h
++++ b/src/nnue/nnue_accumulator.h
+@@ -94,6 +94,7 @@ struct AccumulatorState: public Accumulator, Dirties {
+     // one without an update: when a move is searched again with more depth or an open window, it is
+     // often still the last one that was tried at this ply.
+     std::array<Key, COLOR_NB> computedKey;
++    mutable bool              statUsed = false;
+ 
+     bool computed(Color perspective) const { return computedKey[perspective] == key; }
+     void set_computed(Color perspective) { computedKey[perspective] = key; }
+diff --git a/src/position.cpp b/src/position.cpp
+index 8736ec21..0112b885 100644
+--- a/src/position.cpp
++++ b/src/position.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "position.h"
++#include "stats.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -1103,6 +1104,8 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
+     // occurrence of the same position, negative in the 3-fold case, or zero
+     // if the position was not repeated.
+     st->repetition = 0;
++    STAT_H("do_move repWindow", st->repWindow);
++    STAT_H("do_move dirty threats", dts.list.ssize());
+     for (int i = 4; i <= st->repWindow; i += 2)
+     {
+         StateInfo* stp = &stateInfos[(stateIdx - i) & (MAX_HIST - 1)];
+@@ -1596,6 +1599,7 @@ void Position::undo_null_move() {
+ // value of the move is greater or equal to the given threshold. We'll use an
+ // algorithm similar to alpha-beta pruning with a null window.
+ bool Position::see_ge(Move m, int threshold) const {
++    STAT_C("see_ge");
+ 
+     assert(m.is_ok());
+ 
+@@ -1621,9 +1625,11 @@ bool Position::see_ge(Move m, int threshold) const {
+     Bitboard attackers = attackers_to(to, occupied);
+     Bitboard stmAttackers, bb;
+     int      res = 1;
++    STAT_C("see_ge loop entered");
+ 
+     while (true)
+     {
++        STAT_C("see_ge loop steps");
+         stm = ~stm;
+         attackers &= occupied;
+ 
+@@ -1757,6 +1763,7 @@ bool Position::upcoming_repetition(int ply) const {
+     Key originalKey = st->key;
+     Key other       = originalKey ^ stateInfos[(stateIdx - 1) & (MAX_HIST - 1)].key ^ Zobrist::side;
+ 
++    STAT_H("upcoming_repetition repWindow", st->repWindow);
+     for (int i = 3; i <= st->repWindow; i += 2)
+     {
+         const StateInfo* stp0 = &stateInfos[(stateIdx - i + 1) & (MAX_HIST - 1)];
+diff --git a/src/search.cpp b/src/search.cpp
+index 960a0a99..8a0b1b94 100644
+--- a/src/search.cpp
++++ b/src/search.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "search.h"
++#include "stats.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -72,6 +73,7 @@ inline int lmr_history(int history, int depth) {
+ }
+ 
+ namespace TB = Tablebases;
++inline bool excluded_stat(const Search::Stack* ss) { return bool(ss->excludedMove); }
+ 
+ void syzygy_extend_pv(const OptionsMap&            options,
+                       const Search::LimitsType&    limits,
+@@ -902,6 +904,7 @@ Value Search::Worker::search(
+     }
+ 
+     assert(0 <= ss->ply && ss->ply < MAX_PLY);
++    STAT_C(excluded_stat(ss) ? "search node, excluded move" : PvNode ? "search node, pv" : "search node, non pv");
+ 
+     const Color us             = pos.side_to_move();
+     const bool  priorCapture   = pos.captured_piece();
+@@ -928,6 +931,7 @@ Value Search::Worker::search(
+     assert(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
+ 
+     ss->ttHit            = ttHit;
++    STAT_C(ttHit ? "search tt hit" : "search tt miss");
+     ttData.move          = rootNode ? rootMoves[pvIdx].pv[0] : ttData.move;
+     ttData.value         = value_from_tt(ttData.value, ss->ply, pos.rule50_count());
+     ss->ttPv             = excludedMove ? ss->ttPv : PvNode || ttData.is_pv;
+@@ -1042,6 +1046,7 @@ Value Search::Worker::search(
+         }
+     }
+ 
++    STAT_C("search passes tt cutoff");
+     // Step 7. Tablebases probe
+     if (!rootNode && !excludedMove && can_probe_tablebase(pos, depth, tbConfig))
+     {
+@@ -1181,6 +1186,7 @@ Value Search::Worker::search(
+             prefetch(&(*(ss - 2)->continuationHistory)[make_piece(us, pt)][s]);
+         }
+ 
++    STAT_C("search reaches probcut");
+     // Step 12. ProbCut
+     // If we have a good enough capture (or queen promotion) and a reduced search
+     // returns a value much above beta, we can (almost) safely prune the previous move.
+@@ -1226,6 +1232,7 @@ Value Search::Worker::search(
+     }
+ 
+ moves_loop:  // When in check, search starts here
++    STAT_C("search reaches moves loop");
+ 
+     // Step 13. A small ProbCut idea
+     probCutBeta = beta + 404;
+@@ -1634,6 +1641,8 @@ moves_loop:  // When in check, search starts here
+             (capture ? capturesSearched : quietsSearched).push_back(move);
+     }
+ 
++    STAT_H("moves seen in search loop", moveCount);
++    STAT_H("quiets searched", quietsSearched.size());
+     // Step 23. Check for mate and stalemate, otherwise update best move and history stats
+ 
+     assert(moveCount || !ss->inCheck || excludedMove || !MoveList<ALL>(pos).size());
+@@ -1794,6 +1803,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
+     assert(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
+ 
+     ss->ttHit    = ttHit;
++    STAT_C(ttHit ? "qsearch tt hit" : "qsearch tt miss");
+     ttData.value = value_from_tt(ttData.value, ss->ply, pos.rule50_count());
+ 
+     // At non-PV nodes we check for an early TT cutoff
+@@ -1801,6 +1811,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
+         && (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)))
+         return ttData.value;
+ 
++    STAT_C("qsearch passes tt cutoff");
+     // Step 4. Static evaluation of the position
+     Value unadjustedStaticEval = VALUE_NONE;
+     if (ss->inCheck)
+@@ -1836,6 +1847,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
+         futilityBase = ss->staticEval + 316;
+     }
+ 
++    STAT_C(ss->inCheck ? "qsearch reaches moves loop, in check" : "qsearch reaches moves loop");
+     const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
+ 
+     Square prevSq = (ss - 1)->currentMove.is_ok() ? (ss - 1)->currentMove.to_sq() : SQ_NONE;
+@@ -1923,6 +1935,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
+         }
+     }
+ 
++    STAT_H("moves seen in qsearch loop", moveCount);
+     // Step 9. Check for mate and stalemate
+     // All legal moves have been searched. A special case: if we are
+     // in check and no legal moves were found, it is checkmate.
+@@ -1973,6 +1986,7 @@ TimePoint Search::Worker::elapsed() const {
+ // Evaluate the current position of the game tree, from the point of view of
+ // the side to move.
+ Value Search::Worker::evaluate(const Position& pos) {
++    STAT_C("evaluate");
+     return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+ }
+ 
+diff --git a/src/stats.h b/src/stats.h
+new file mode 100644
+index 00000000..e2e65109
+--- /dev/null
++++ b/src/stats.h
+@@ -0,0 +1,65 @@
++#ifndef STATS_H_INCLUDED
++#define STATS_H_INCLUDED
++// Counters for one thread, printed when the program ends
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <string>
++#include <unordered_map>
++
++struct SfStats {
++    std::map<std::string, std::uint64_t>           counts;
++    std::map<std::string, std::array<std::uint64_t, 130>> hist;
++    std::unordered_map<const void*, std::array<std::uint8_t, 8>> rowMax;
++
++    static SfStats& get() {
++        static SfStats s;
++        return s;
++    }
++    void h(const char* name, long v) { hist[name][v < 0 ? 0 : v > 129 ? 129 : v]++; }
++    void c(const char* name, std::uint64_t n = 1) { counts[name] += n; }
++
++    const std::array<std::uint8_t, 8>& row(const signed char* r) {
++        auto it = rowMax.find(r);
++        if (it == rowMax.end())
++        {
++            std::array<std::uint8_t, 8> m{};
++            for (int t = 0; t < 8; ++t)
++                for (int i = 0; i < 128; ++i)
++                {
++                    int w = int(static_cast<unsigned char>(r[t * 128 + i])) - 128;
++                    // distance to the range [-64, 63]
++                    int a = w < 0 ? -w - 1 : w;
++                    if (a > m[t])
++                        m[t] = std::uint8_t(a);
++                }
++            it = rowMax.emplace(r, m).first;
++        }
++        return it->second;
++    }
++
++    ~SfStats() {
++        std::fflush(stdout);
++        for (auto& [k, v] : counts)
++            std::fprintf(stderr, "STAT count %-40s %12llu\n", k.c_str(), (unsigned long long) v);
++        for (auto& [k, a] : hist)
++        {
++            std::uint64_t n = 0;
++            double        s = 0;
++            for (int i = 0; i < 130; ++i)
++                n += a[i], s += double(i) * double(a[i]);
++            std::fprintf(stderr, "STAT hist %s n=%llu mean=%.3f:", k.c_str(), (unsigned long long) n,
++                         n ? s / double(n) : 0.0);
++            for (int i = 0; i < 130; ++i)
++                if (a[i])
++                    std::fprintf(stderr, " %d:%.2f%%", i, 100.0 * double(a[i]) / double(n));
++            std::fprintf(stderr, "\n");
++        }
++    }
++};
++#define STAT_H(name, v) SfStats::get().h(name, long(v))
++#define STAT_C(name) SfStats::get().c(name)
++#define STAT_N(name, n) SfStats::get().c(name, (n))
++#endif

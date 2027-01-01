@@ -8,27 +8,20 @@ permissions:
   contents: read
 
 jobs:
-  profile:
-    name: profile ${{ matrix.comp }} ${{ matrix.arch }} ${{ matrix.n }}
+  stats:
+    name: counters
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { comp: gcc, arch: x86-64-avx2, n: 1 }
-          - { comp: clang, arch: x86-64-avx2, n: 1 }
-          - { comp: gcc, arch: x86-64-avx512icl, n: 1 }
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Profile
-        run: bash .github/speed/profile.sh ${{ matrix.comp }} ${{ matrix.arch }} "$GITHUB_WORKSPACE/out"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
-        with:
-          name: profile-${{ matrix.comp }}-${{ matrix.arch }}-${{ matrix.n }}
-          path: out
-          retention-days: 5
+      - name: Count
+        run: |
+          lscpu | grep "Model name"
+          git apply .github/speed/stats.patch
+          cd src
+          make -j4 build ARCH=x86-64-avx2 COMP=gcc > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          ./stockfish bench > /dev/null 2> stats.txt
+          grep -E "STAT|Nodes searched" stats.txt | sed 's/^/RESULT /'
