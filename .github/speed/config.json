@@ -1,11 +1,41 @@
 {
-  "base": {"name": "base", "ref": "f520c97ee70bf4051529a365d5eee2303d0da3a9"},
+  "base": {
+    "name": "base",
+    "ref": "f520c97ee70bf4051529a365d5eee2303d0da3a9"
+  },
   "candidates": [
-    {"name": "same", "ref": "f520c97ee70bf4051529a365d5eee2303d0da3a9"},
-    {"name": "moved", "ref": "f520c97ee70bf4051529a365d5eee2303d0da3a9", "shift": 8},
-    {"name": "lazy1", "ref": "cd8ad826f47cf4ac5cac624b43c424b2527745b9"}
+    {
+      "name": "loops",
+      "ref": "fd2ffdbe8f60daebd15af77f4104b5160a13e956"
+    },
+    {
+      "name": "weights",
+      "ref": "525243f159b6aa4cdce8e26b79f3ac8c77d5ad73"
+    },
+    {
+      "name": "rows",
+      "ref": "df0deedffd2c5d695a0146568a0ce5a622d15011"
+    },
+    {
+      "name": "rows+request",
+      "ref": "14e43b7baffe9b988cb0b146e2cefbb01811a3dc"
+    }
   ],
-  "pads": [0, 16, 32],
-  "rounds": 20,
-  "minutes": 30
+  "benches": [
+    {
+      "args": "bench",
+      "nodes": 2828018
+    },
+    {
+      "args": "bench 512 1 13",
+      "busy": true
+    }
+  ],
+  "pads": [
+    0,
+    16,
+    32
+  ],
+  "rounds": 12,
+  "minutes": 38
 }
