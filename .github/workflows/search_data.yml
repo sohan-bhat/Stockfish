@@ -1,0 +1,56 @@
+name: Search data
+on:
+  push:
+    branches:
+      - ci-search-data
+
+permissions:
+  contents: read
+
+jobs:
+  data:
+    name: data ${{ matrix.seed }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1]
+    env:
+      MINUTES: 6
+      NODES: 250000
+      TAKE: 1000000
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build
+        working-directory: src
+        run: make -j4 build ARCH=x86-64-avx2 > build.log 2>&1 || { grep -E "error|Error" build.log | head -40; tail -30 build.log; exit 1; }
+      - name: Bench
+        working-directory: src
+        run: |
+          ./stockfish bench 2>&1 | tail -4
+          rm -f probe_*.bin
+      - name: Book
+        run: |
+          curl -sL -o book.zip https://github.com/official-stockfish/books/raw/master/UHO_Lichess_4852_v1.epd.zip
+          echo "4e298f11e8acfa106babe02968f2e61582145e7874c59284690b20b9650e0e07  book.zip" | sha256sum -c
+          unzip -q book.zip
+      - name: Play
+        run: |
+          for i in 1 2 3 4; do python3 ci/play.py src/stockfish UHO_Lichess_4852_v1.epd $((${{ matrix.seed }} * 100 + i)) $NODES $MINUTES & done
+          wait
+          ls -la probe_*.bin
+      - name: Count
+        run: |
+          pip install -q numpy
+          python3 ci/stats.py $TAKE
+          xz -T4 -3 sample.bin
+          ls -la sample.bin.xz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sample-${{ matrix.seed }}
+          path: sample.bin.xz
+          retention-days: 5
+          compression-level: 0
