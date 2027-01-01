@@ -112,7 +112,7 @@ class AccumulatorStack {
     void     pop() noexcept;
 
     // To be called right after a move is made
-    void find_rows() noexcept;
+    void find_rows(const Position& pos, const FeatureTransformer& featureTransformer) noexcept;
 
     void evaluate(const Position&           pos,
                   const FeatureTransformer& featureTransformer,

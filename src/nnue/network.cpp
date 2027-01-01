@@ -140,6 +140,10 @@ int Network::layer_stack(const Position& pos) const {
     return layerStackIndex[((band * 4 + queens) * 3 + layout) * 2 + many];
 }
 
+void Network::find_rows(const Position& pos, AccumulatorStack& accumulatorStack) const {
+    accumulatorStack.find_rows(pos, featureTransformer);
+}
+
 Value Network::evaluate(const Position&    pos,
                         AccumulatorStack&  accumulatorStack,
                         AccumulatorCaches& cache) const {

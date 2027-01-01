@@ -273,11 +273,18 @@ void FullThreats::list_active_rows(Color                   perspective,
     }
 }
 
-void FullThreats::find_rows(DiffType& diff) {
+void FullThreats::find_rows(DiffType&               diff,
+                            const ThreatWeightType* weights,
+                            const Square (&ksq)[COLOR_NB]) {
+    const u32 white = turn_of(WHITE, ksq[WHITE]);
+    const u32 black = turn_of(BLACK, ksq[BLACK]);
+
     for (auto& dirty : diff.list)
     {
         const u32 number = row_number(dirty.raw());
 
+        RowLists::fetched_row(weights, number / 4 ^ white);
+        RowLists::fetched_row(weights, number / 4 ^ black);
         dirty = DirtyThreat(number | u32(dirty.add()) << 31);
     }
 }

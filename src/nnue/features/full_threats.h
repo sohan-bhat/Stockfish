@@ -80,8 +80,10 @@ class FullThreats {
                                  RowLists&               lists);
 
     // Replaces the changed threats by the numbers of their rows for White with her king on the
-    // files e to h
-    static void find_rows(DiffType& diff);
+    // files e to h, and requests the rows for both sides from memory
+    static void find_rows(DiffType&               diff,
+                          const ThreatWeightType* weights,
+                          const Square (&ksq)[COLOR_NB]);
 
     // List the rows of recently changed features, after find_rows(). The other way round if the
     // last move is taken back.

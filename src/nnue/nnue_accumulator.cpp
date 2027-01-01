@@ -92,10 +92,13 @@ void AccumulatorStack::pop() noexcept {
     size--;
 }
 
-// Looks up which rows of weights the last move changes. This is done in advance for every move,
-// because the search has to wait for the entry of the hash table anyway.
-void AccumulatorStack::find_rows() noexcept {
-    ThreatFeatureSet::find_rows(mut_latest().dirtyThreats);
+// Looks up which rows of weights the last move changes, and requests them from memory. This is done
+// in advance for every move, because the search has to wait for the entry of the hash table anyway.
+void AccumulatorStack::find_rows(const Position&           pos,
+                                 const FeatureTransformer& featureTransformer) noexcept {
+    ThreatFeatureSet::find_rows(mut_latest().dirtyThreats,
+                                featureTransformer.threatAndPpWeights.data(),
+                                {pos.square<KING>(WHITE), pos.square<KING>(BLACK)});
 }
 
 void AccumulatorStack::evaluate(const Position&           pos,

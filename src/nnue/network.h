@@ -75,6 +75,8 @@ class Network {
     // Differs between builds that store the same parameters differently
     static usize get_layout_hash();
 
+    void find_rows(const Position& pos, AccumulatorStack& accumulatorStack) const;
+
     Value evaluate(const Position&    pos,
                    AccumulatorStack&  accumulatorStack,
                    AccumulatorCaches& cache) const;
