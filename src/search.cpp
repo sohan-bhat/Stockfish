@@ -26,6 +26,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
+#include <unistd.h>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -87,6 +89,29 @@ namespace {
 constexpr u64 NODES_LIMIT_OUTPUT = 10'000'000;
 
 constexpr int SEARCHEDLIST_CAPACITY = 32;
+
+// Data collection only. Every record has REC numbers of 16 bits.
+constexpr int REC  = 80;
+constexpr int NONE = -32000;
+struct ProbeLog {
+    FILE* f = nullptr;
+    void  write(const i16* x) {
+        if (!f)
+        {
+            char name[64];
+            std::snprintf(name, sizeof name, "probe_%d.bin", int(getpid()));
+            f = std::fopen(name, "wb");
+            std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
+        }
+        std::fwrite(x, sizeof(i16), REC, f);
+    }
+    ~ProbeLog() {
+        if (f)
+            std::fclose(f);
+    }
+} probeLog;
+i16 c16(i64 v) { return i16(std::clamp<i64>(v, -31999, 31999)); }
+i16 lg(u64 n) { return i16(16 * std::log2(double(n) + 1)); }
 using SearchedList                  = ValueList<Move, SEARCHEDLIST_CAPACITY>;
 
 // Reductions lookup table indexed by depth or move number.
@@ -857,6 +882,16 @@ Value Search::Worker::search(
             return alpha;
     }
 
+    int pm = 0;
+    if (probePly == ss->ply)
+    {
+        pm       = probeMode;
+        probePly = -1;
+    }
+    const Depth rawDepth = depth;
+    Value       nmpVal = VALUE_NONE, pcVal = VALUE_NONE;
+    int         hind = 0;
+
     PVMoves pv;
 
     Move  move, bestMove;
@@ -969,9 +1004,9 @@ Value Search::Worker::search(
 
     // Hindsight adjustment of reductions based on static evaluation difference
     if (priorReduction >= 3 && !opponentWorsening)
-        depth++;
+        depth++, hind |= 1;
     if (priorReduction >= 2 && depth >= 2 && staticEvalDiff > 166)
-        depth--;
+        depth--, hind |= 2;
 
     // A reduced move whose static eval gain beats that of every reduced
     // sibling before it gets one ply back.
@@ -985,12 +1020,98 @@ Value Search::Worker::search(
         {
             (ss - 1)->evalRecord = gain;
             depth++;
+            hind |= 4;
         }
     }
 
+    const TTData ttd      = ttData;
+    const int    pMoveCnt = (ss - 1)->moveCount, pStat = (ss - 1)->statScore;
+
+    auto fill_node = [&](i16* x, int type) {
+        x[0]  = i16(type);
+        x[1]  = i16(depth);
+        x[2]  = PvNode ? 2 : cutNode;
+        x[3]  = ss->ttPv;
+        x[4]  = improving;
+        x[5]  = opponentWorsening;
+        x[6]  = c16(staticEvalDiff);
+        x[7]  = is_valid((ss - 2)->staticEval) && is_valid(ss->staticEval)
+                ? c16(ss->staticEval - (ss - 2)->staticEval)
+                : i16(NONE);
+        x[8]  = ss->inCheck;
+        x[9]  = priorCapture;
+        x[10] = i16(priorReduction);
+        x[11] = i16(pMoveCnt);
+        x[12] = c16(pStat / 16);
+        x[13] = ss->ttHit;
+        x[14] = i16(ttd.bound);
+        x[15] = ss->ttHit && ttd.depth > 0 ? i16(ttd.depth - depth) : i16(-99);
+        x[16] = is_valid(ttd.value) ? c16(ttd.value - beta) : i16(NONE);
+        x[17] = ttd.move ? 1 + ttCapture : 0;
+        x[18] = is_valid(eval) ? c16(eval - beta) : i16(NONE);
+        x[19] = is_valid(ss->staticEval) ? c16(ss->staticEval - beta) : i16(NONE);
+        x[20] = c16(correctionValue / 131072);
+        x[21] = i16((ss + 1)->cutoffCnt);
+        x[22] = i16(ss->ply);
+        x[23] = i16(rootDepth);
+        x[24] = i16(pos.rule50_count());
+        x[25] = i16(pos.non_pawn_material() / 16);
+        x[26] = i16(pos.count<ALL_PIECES>());
+
+        const Bitboard bp = pos.threats_by(PAWN);
+        const Bitboard bm = bp | pos.threats_by(KNIGHT) | pos.threats_by(BISHOP);
+        const Bitboard br = bm | pos.threats_by(ROOK);
+        x[27] = br & pos.pieces(us, QUEEN)            ? 3
+              : bm & pos.pieces(us, ROOK)             ? 2
+              : bp & pos.pieces(us, KNIGHT, BISHOP) ? 1
+                                                      : 0;
+        const Bitboard occ = pos.pieces();
+        const Bitboard op  = pos.xattacks_by(PAWN, us, occ);
+        const Bitboard om = op | pos.xattacks_by(KNIGHT, us, occ) | pos.xattacks_by(BISHOP, us, occ);
+        const Bitboard orr = om | pos.xattacks_by(ROOK, us, occ);
+        const Bitboard all = orr | pos.xattacks_by(QUEEN, us, occ) | pos.xattacks_by(KING, us, occ);
+        x[28]              = orr & pos.pieces(~us, QUEEN)           ? 3
+                           : om & pos.pieces(~us, ROOK)             ? 2
+                           : op & pos.pieces(~us, KNIGHT, BISHOP) ? 1
+                                                                    : 0;
+        x[29] = i16(popcount(pos.threats_by(ALL_PIECES) & pos.pieces(us) & ~all
+                             & ~pos.pieces(PAWN) & ~pos.pieces(KING)));
+        x[30] = is_valid(nmpVal) ? c16(nmpVal - beta) : i16(NONE);
+        x[31] = is_valid(pcVal) ? c16(pcVal - beta) : i16(NONE);
+        x[32] = ss->followPV;
+        x[33] = i16(ss->priorNMPFailHigh);
+        x[34] = i16(ttMoveHistory);
+        x[35] = c16((ss->ply & 1 ? -1 : 1) * rootMoves[0].averageScore - beta);
+        x[36] = i16(hind);
+        x[37] = (ss - 1)->inCheck;
+        x[38] = i16(rawDepth);
+        x[39] = (ss - 1)->ttPv;
+    };
+
+    // Search this node again from a later step, then put everything back
+    auto reenter = [&](int mode, Depth d, u64& cnt) {
+        const auto  raw = ttWriter.save();
+        const Stack s0 = *ss, s1 = *(ss + 1);
+        const u64   before = nodes;
+        probePly           = ss->ply;
+        probeMode          = mode;
+        Value v            = search<NonPV>(pos, ss, beta - 1, beta, d, cutNode);
+        probePly           = -1;
+        cnt                = nodes - before;
+        nodes              = before;
+        *ss                = s0;
+        *(ss + 1)          = s1;
+        auto [h, dd, w]    = tt.probe(posKey);
+        if (h)
+            w.penalize(1000);
+        ttWriter.restore(raw);
+        return v;
+    };
+    const bool mayProbe = !inProbe && !pm && !PvNode && !excludedMove && !is_decisive(beta);
+
     // Step 6. At non-PV nodes we check for an early TT cutoff. Note that we
     //         always check the validity of the TT value because of access races.
-    if (!PvNode && !excludedMove && is_valid(ttData.value)
+    if (!PvNode && !excludedMove && !pm && is_valid(ttData.value)
         && ttData.depth > depth - (ttData.value <= beta))
     {
         // Case A: TT entry can produce a cutoff
@@ -1080,11 +1201,15 @@ Value Search::Worker::search(
         }
     }
 
-    if (ss->inCheck)
+    if (ss->inCheck || pm == 1)
+    {
+        if (!ss->inCheck)
+            improving |= ss->staticEval >= beta;
         goto moves_loop;
+    }
 
     // Use static evaluation difference to improve quiet move ordering
-    if ((ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && !priorCapture)
+    if (!pm && (ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && !priorCapture)
     {
         int evalDiff = std::clamp(-staticEvalDiff, -191, 177) + 60;
         mainHistory[~us][(ss - 1)->currentMove.raw()] << evalDiff * 10;
@@ -1096,13 +1221,65 @@ Value Search::Worker::search(
 
     // Step 8. Razoring
     // If eval is really low, skip search entirely and return the qsearch value
-    if (allNode && eval < alpha - 339 * depth && !seekMate)
+    if (mayProbe && allNode && !seekMate && depth <= 12 && eval < alpha - 339 * depth + 500
+        && (prng() & (depth <= 2 ? 511 : 63)) == 0)
+    {
+        i16 x[REC] = {};
+        fill_node(x, 5);
+        inProbe          = true;
+        const Stack s0 = *ss, s1 = *(ss + 1);
+        const u64   before = nodes;
+        const auto  raw    = ttWriter.save();
+        const Value q      = qsearch<NonPV>(pos, ss, alpha, beta);
+        const u64   qn     = nodes - before;
+        nodes              = before;
+        *ss                = s0;
+        *(ss + 1)          = s1;
+        ttWriter.restore(raw);
+        u64         n = 0;
+        const Value v = reenter(3, depth, n);
+        inProbe       = false;
+        x[63]         = c16(q - alpha);
+        x[65]         = c16(v - alpha);
+        x[66]         = lg(qn);
+        x[68]         = lg(n);
+        x[69]         = c16(alpha - 339 * depth - eval);
+        if (!threads.stop.load(std::memory_order_relaxed))
+            probeLog.write(x);
+    }
+
+    if (pm != 2 && pm != 3 && allNode && eval < alpha - 339 * depth && !seekMate)
         return qsearch<NonPV>(pos, ss, alpha, beta);
 
     // Step 9. Futility pruning: child node
     // The depth condition is important for mate finding. It should NOT be tuned.
-    if (!ss->ttPv && depth < (seekMate ? 6 : 19) && eval >= beta && (!ttData.move || ttCapture)
-        && !is_loss(beta) && !is_win(eval))
+    if (mayProbe && !ss->ttPv && depth < (seekMate ? 6 : 15) && eval >= beta && !is_win(eval)
+        && (prng() & (depth <= 2 ? 511 : 127)) == 0)
+    {
+        int mult = std::min(45 + depth * 4, 87);
+        mult -= 20 * !ss->ttHit;
+        const int margin = mult * depth - (2790 * improving + 316 * opponentWorsening) * mult / 1024
+                         + std::abs(correctionValue) / 187260;
+        const int slack = eval - margin - beta;
+        if (slack > -500 && slack < 1000)
+        {
+            i16 x[REC] = {};
+            fill_node(x, 2);
+            inProbe       = true;
+            u64         n = 0;
+            const Value v = reenter(2, depth, n);
+            inProbe       = false;
+            x[41]         = c16(mult);
+            x[65]         = c16(v - beta);
+            x[68]         = lg(n);
+            x[69]         = c16(slack);
+            if (!threads.stop.load(std::memory_order_relaxed))
+                probeLog.write(x);
+        }
+    }
+
+    if (pm != 2 && !ss->ttPv && depth < (seekMate ? 6 : 19) && eval >= beta
+        && (!ttData.move || ttCapture) && !is_loss(beta) && !is_win(eval))
     {
         Value futilityMult = std::min(45 + depth * 4, 87);
         futilityMult -= 20 * !ss->ttHit;
@@ -1132,6 +1309,7 @@ Value Search::Worker::search(
         Value nullValue = -search<NonPV>(pos, ss + 1, -beta, -beta + 1, depth - R, false);
 
         undo_null_move(pos);
+        nmpVal = nullValue;
 
         // Do not return unproven mate or TB scores
         if (nullValue >= beta && !is_win(nullValue))
@@ -1162,7 +1340,7 @@ Value Search::Worker::search(
         // If the null move search only just failed low, a real move is likely
         // to hold beta, so search the rest of the node one ply shallower.
         else if (nullValue >= beta - 57 && depth >= 2)
-            depth--;
+            depth--, hind |= 8;
     }
 
     improving |= ss->staticEval >= beta;
@@ -1171,7 +1349,7 @@ Value Search::Worker::search(
     // At sufficient depth, reduce depth for PV/Cut nodes without a TTMove.
     // (*Scaler) Making IIR more aggressive scales poorly.
     if (!allNode && depth >= 6 && !ttData.move)
-        depth--;
+        depth--, hind |= 16;
 
     for (PieceType pt = PAWN; pt <= KING; ++pt)
         for (Square s : {SQ_A1, SQ_A5})
@@ -1212,6 +1390,7 @@ Value Search::Worker::search(
                                        !cutNode);
 
             undo_move(pos, move);
+            pcVal = is_valid(pcVal) ? std::max(pcVal, value) : value;
 
             if (value >= probCutBeta)
             {
@@ -1233,6 +1412,23 @@ moves_loop:  // When in check, search starts here
         && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
 
+    if (mayProbe && depth >= 2 && depth <= 15 && (prng() & (depth == 2 ? 255 : 127)) == 0)
+    {
+        i16 x[REC] = {};
+        fill_node(x, 3);
+        inProbe        = true;
+        u64         n1 = 0, n0 = 0;
+        const Value v1 = reenter(1, depth - 1, n1);
+        const Value v0 = reenter(1, depth, n0);
+        inProbe        = false;
+        x[63]          = c16(v1 - beta);
+        x[65]          = c16(v0 - beta);
+        x[66]          = lg(n1);
+        x[68]          = lg(n0);
+        if (!threads.stop.load(std::memory_order_relaxed))
+            probeLog.write(x);
+    }
+
     const PieceToHistory* contHist[] = {
       (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
@@ -1244,6 +1440,11 @@ moves_loop:  // When in check, search starts here
     value = bestValue;
 
     int moveCount = 0;
+
+    Value      singVal  = VALUE_NONE;
+    int        singExt = 0, lmpExtra = 0;
+    bool       lmpSeen = false;
+    const bool openNode = !inProbe && !rootNode && !excludedMove && (prng() & 15) == 0;
 
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -1287,6 +1488,150 @@ moves_loop:  // When in check, search starts here
         if (ss->ttPv)
             r += 958;
 
+        const bool lmpNow = lmpSeen && !capture;
+
+        if (openNode && moveCount > 1 && depth <= 14 && bestValue != -VALUE_INFINITE
+            && !is_loss(bestValue) && !is_decisive(alpha) && pos.non_pawn_material(us)
+            && (prng() & (depth == 1 ? 127 : depth == 2 ? 63 : 31)) == 0)
+        {
+            i16 x[REC] = {};
+            fill_node(x, 1);
+            const Square to  = move.to_sq();
+            const Piece  cpc = move.type_of() == EN_PASSANT ? make_piece(~us, PAWN) : pos.piece_on(to);
+            const int captHist = capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
+            const int ch0 = (*contHist[0])[movedPiece][to], ch1 = (*contHist[1])[movedPiece][to];
+            const int mh = mainHistory[us][move.raw()];
+            const int ph = sharedHistory.pawn_entry(pos)[movedPiece][to];
+
+            int fr = r;
+            if (ss->ttPv)
+                fr -= 3188 + PvNode * 986 + (is_valid(ttd.value) && ttd.value > alpha) * 889
+                    + (ttd.depth >= depth) * (834 + cutNode * 933);
+            fr += 696 - moveCount * 70 - std::abs(correctionValue) / 25622;
+            if (cutNode)
+                fr += 4267 + 1031 * !ttd.move;
+            if (ttCapture)
+                fr += 1057;
+            if ((ss + 1)->cutoffCnt > 1)
+                fr += 257 + 1061 * ((ss + 1)->cutoffCnt > 2) + 1154 * allNode;
+            const int stat = capture ? (973 * int(PieceValue[cpc]) + 124 * captHist) / 128
+                                     : (2236 * mh + 1160 * ch0 + 1082 * ch1) / 1024;
+            fr -= stat * 429 / 4096;
+            if (!capture)
+                fr += 3 * std::clamp(int(alpha - eval), -64, 96);
+            if (allNode)
+                fr += fr * 268 / (256 * depth + 286);
+
+            int flags = lmpNow, lmrDepth = newDepth - r / 1024, fv = 0;
+            if (capture || givesCheck)
+            {
+                fv = ss->staticEval + 234 + 238 * lmrDepth + PieceValue[pos.piece_on(to)]
+                   + 117 * captHist / 1024;
+                if (!givesCheck && lmrDepth < 8 && fv <= alpha)
+                    flags |= 2;
+                const int margin = 173 * depth + captHist * 33 / 1024;
+                if ((alpha >= VALUE_DRAW || pos.non_pawn_material(us) != PieceValue[movedPiece])
+                    && !pos.see_ge(move, -margin))
+                    flags |= 4;
+            }
+            else if (!ss->followPV || !PvNode)
+            {
+                int history = (961 * ch0 + 923 * ch1 + 1012 * ph) / 1024;
+                if (history < -4346 * depth)
+                    flags |= 8;
+                history += 69 * mh / 32;
+                lmrDepth += lmr_history(history, depth);
+                fv = ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152;
+                if (!ss->inCheck && lmrDepth < 12 && fv <= alpha)
+                    flags |= 16;
+                lmrDepth = std::max(lmrDepth, 0);
+                if (!pos.see_ge(move, -25 * lmrDepth * lmrDepth))
+                    flags |= 32;
+            }
+
+            const Bitboard bp = pos.threats_by(PAWN);
+            const Bitboard bm = bp | pos.threats_by(KNIGHT) | pos.threats_by(BISHOP);
+            const Bitboard br = bm | pos.threats_by(ROOK);
+            const PieceType pt = type_of(movedPiece);
+            const Bitboard  lesser = pt == QUEEN ? br : pt == ROOK ? bm : pt == KNIGHT || pt == BISHOP ? bp : 0;
+
+            x[40] = i16(moveCount + lmpExtra);
+            x[41] = c16(fr);
+            x[42] = capture;
+            x[43] = givesCheck;
+            x[44] = i16(pt);
+            x[45] = i16(type_of(cpc));
+            x[46] = c16(stat / 16);
+            x[47] = c16(ch0);
+            x[48] = c16(ch1);
+            x[49] = c16(mh);
+            x[50] = c16(ph);
+            x[51] = c16((*contHist[3])[movedPiece][to]);
+            x[52] = c16(captHist);
+            x[53] = is_valid(singVal) ? c16(ttd.value - singVal) : i16(NONE);
+            x[54] = i16(singExt);
+            x[55] = c16(alpha - bestValue);
+            x[56] = bool(bestMove);
+            x[57] = i16(flags);
+            x[58] = bool(lesser & move.from_sq());
+            x[59] = bool(lesser & to);
+            x[60] = pos.see_ge(move, 0);
+            x[69] = c16(fv - alpha);
+            x[70] = to == prevSq;
+            x[71] = i16(quietsSearched.size());
+            x[72] = i16(capturesSearched.size());
+            x[74] = bool(pos.threats_by(ALL_PIECES) & to);
+            x[75] = c16(r);
+            x[76] = c16(lmrDepth);
+            x[77] = lmpNow;
+
+            const Depth nd = depth - 1;
+            const Depth d =
+              std::max(1, nd + std::min(-fr / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
+            x[61] = i16(d);
+            x[62] = i16(nd);
+            x[63] = x[64] = i16(NONE);
+
+            inProbe          = true;
+            const Stack s0 = *ss, s1 = *(ss + 1);
+            const u64   before = nodes;
+            do_move(pos, move, givesCheck, capture, *ss);
+
+            auto child = [&](Depth cd, bool cn) {
+                const u64 b   = nodes;
+                ss->reduction = cn && cd < nd ? nd - cd : 0;
+                Value v       = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, cd, cn);
+                ss->reduction  = 0;
+                ss->evalRecord = s0.evalRecord;
+                return std::pair<Value, u64>(v, nodes - b);
+            };
+            if (d < nd)
+            {
+                if (d > 1)
+                {
+                    auto [v, n] = child(d - 1, true);
+                    x[63]       = c16(v - alpha);
+                    x[66]       = lg(n);
+                }
+                auto [v, n] = child(d, true);
+                x[64]       = c16(v - alpha);
+                x[67]       = lg(n);
+            }
+            auto [vf, nf] = child(nd, !cutNode);
+            x[65]         = c16(vf - alpha);
+            x[68]         = lg(nf);
+            x[73]         = (ss + 1)->inCheck || !is_valid((ss + 1)->staticEval)
+                            ? i16(NONE)
+                            : c16(-(ss + 1)->staticEval - alpha);
+            undo_move(pos, move);
+            nodes     = before;
+            *ss       = s0;
+            *(ss + 1) = s1;
+            inProbe   = false;
+            if (!threads.stop.load(std::memory_order_relaxed))
+                probeLog.write(x);
+        }
+
         // Step 15. Pruning at shallow depths.
         // Depth conditions are important for mate finding.
         if (!rootNode && pos.non_pawn_material(us) && bestValue != -VALUE_INFINITE
@@ -1294,7 +1639,17 @@ moves_loop:  // When in check, search starts here
         {
             // Skip quiet moves if movecount exceeds our threshold
             if (moveCount >= (3 + depth * depth) / (2 - improving))
-                mp.skip_quiet_moves();
+            {
+                if (!openNode)
+                    mp.skip_quiet_moves();
+                else if (lmpSeen && !capture)
+                {
+                    --moveCount, ++lmpExtra;
+                    ss->moveCount = moveCount;
+                    continue;
+                }
+                lmpSeen = true;
+            }
 
             // Reduced depth of the next LMR search
             int lmrDepth = newDepth - r / 1024;
@@ -1380,6 +1735,7 @@ moves_loop:  // When in check, search starts here
             ss->excludedMove = move;
             value = search<NonPV>(pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
             ss->excludedMove = Move::none();
+            singVal          = value;
 
             if (value < singularBeta)
             {
@@ -1434,6 +1790,8 @@ moves_loop:  // When in check, search starts here
 
         // Add extension to new depth
         newDepth += extension;
+        if (move == ttData.move)
+            singExt = extension;
 
         // Step 18. Compute and apply late moves reductions/extensions (LMR)
 

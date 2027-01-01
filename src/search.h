@@ -360,6 +360,17 @@ class Worker {
     Depth     rootDepth;
     bool      seekMate = false;
 
+    // data collection only
+    int  probePly = -1, probeMode = 0;
+    bool inProbe  = false;
+    u64  probeRng = 88172645463325252ULL;
+    u64  prng() {
+        probeRng ^= probeRng << 13;
+        probeRng ^= probeRng >> 7;
+        probeRng ^= probeRng << 17;
+        return probeRng >> 11;
+    }
+
     PVMoves lastIterationIdxPV;
 
     usize                     threadIdx, numaThreadIdx, numaTotal;

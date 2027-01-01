@@ -174,6 +174,21 @@ void TTWriter::penalize(int penalty) {
 }
 
 
+TTWriter::Raw TTWriter::save() const {
+    Raw r;
+    r.key = (u64(cluster->keys) >> (KeyBits * index)) & KeyMask;
+    std::memcpy(r.e, reinterpret_cast<const char*>(&cluster->entry[index]), 8);
+    return r;
+}
+
+void TTWriter::restore(const Raw& r) const {
+    const int shift = KeyBits * index;
+    const u64 keys  = cluster->keys;
+    cluster->keys   = (keys & ~(KeyMask << shift)) | (r.key << shift);
+    std::memcpy(reinterpret_cast<char*>(&cluster->entry[index]), r.e, 8);
+}
+
+
 // Sets the size of the transposition table, measured in megabytes.
 // Transposition table consists of clusters and each cluster consists
 // of ClusterSize number of TTEntry.

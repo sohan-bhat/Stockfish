@@ -72,6 +72,14 @@ struct TTWriter {
     void write(Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 generation8);
     void penalize(int penalty);  // decrement stored depth by the penalty
 
+    // data collection only
+    struct Raw {
+        u64           key;
+        unsigned char e[8];
+    };
+    Raw  save() const;
+    void restore(const Raw& r) const;
+
    private:
     friend class TranspositionTable;
     Cluster* cluster;
