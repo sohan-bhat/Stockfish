@@ -141,6 +141,7 @@ class Position {
     void
     do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* worker = nullptr);
     void undo_move(Move m);
+    void list_threats(Dirties& dirties);
     void do_null_move();
     void undo_null_move();
 

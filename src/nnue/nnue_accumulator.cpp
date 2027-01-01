@@ -77,8 +77,9 @@ void AccumulatorStack::reset() noexcept {
         st.computedKey.fill(0);
 }
 
-Dirties& AccumulatorStack::push(const Position& pos) noexcept {
+Dirties& AccumulatorStack::push(Position& pos) noexcept {
     assert(size < MaxSize);
+    list_threats(pos);
     auto& st       = accumulators[size];
     st.blockBefore = PSQFeatureSet::block_state(pos);
     new (&st.dirtyThreats) DirtyThreats;
@@ -92,10 +93,15 @@ void AccumulatorStack::pop() noexcept {
     size--;
 }
 
+// To be called before the latest state is evaluated or the board changes
+void AccumulatorStack::list_threats(Position& pos) noexcept { pos.list_threats(mut_latest()); }
+
 void AccumulatorStack::evaluate(const Position&           pos,
                                 const FeatureTransformer& featureTransformer,
                                 // Silence spurious warning on GCC 10
                                 [[maybe_unused]] AccumulatorCaches& cache) noexcept {
+    assert(!latest().dirtyThreats.pending);
+
     const usize last_white = find_last_usable_accumulator(WHITE, pos);
     const usize last_black = find_last_usable_accumulator(BLACK, pos);
 

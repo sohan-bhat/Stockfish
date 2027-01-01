@@ -1070,8 +1070,21 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         prefetch(&history->nonpawn_correction_entry<BLACK>(*this));
     }
 
-    // Move the piece. The tricky Chess960 castling is handled earlier
-    if (m.type_of() != CASTLING)
+    // Move the piece. The tricky Chess960 castling is handled earlier. Many nodes return before
+    // the threats that changed are needed, so the usual moves leave them to list_threats().
+    if (m.type_of() == NORMAL)
+    {
+        dts.pending = true;
+
+        if (captured)
+        {
+            remove_piece(from);
+            swap_piece(to, pc);
+        }
+        else
+            move_piece(from, to);
+    }
+    else if (m.type_of() != CASTLING)
     {
         const Piece toPc = m.type_of() == PROMOTION ? make_piece(us, m.promotion_type()) : pc;
 
@@ -1122,6 +1135,32 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     assert(!(bool(captured) || m.type_of() == CASTLING) ^ (dp.remove_sq != SQ_NONE));
     assert(dp.from != SQ_NONE);
     assert(!(dp.add_sq != SQ_NONE) ^ (m.type_of() == PROMOTION || m.type_of() == CASTLING));
+}
+
+
+// Lists the threats that the last move changed, if do_move() has left that open. The board must be
+// as it was right after the move, which is taken back on it and made again.
+void Position::list_threats(Dirties& dirties) {
+
+    const DirtyPiece& dp  = dirties.dirtyPiece;
+    DirtyThreats&     dts = dirties.dirtyThreats;
+
+    if (!dts.pending)
+        return;
+
+    dts.pending = false;
+    move_piece(dp.to, dp.from);
+
+    if (dp.remove_sq == SQ_NONE)
+        move_piece(dp.from, dp.to, &dts);
+    else
+    {
+        put_piece(dp.remove_pc, dp.to);
+        remove_piece(dp.from, &dts);
+        swap_piece(dp.to, dp.pc, &dts);
+    }
+
+    assert(pos_is_ok());
 }
 
 

@@ -347,7 +347,7 @@ class Worker {
 
     TimePoint elapsed() const;
 
-    Value evaluate(const Position&);
+    Value evaluate(Position&);
 
     LimitsType limits;
 

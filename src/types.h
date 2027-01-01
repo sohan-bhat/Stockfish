@@ -345,6 +345,7 @@ using DirtyThreatList = ValueList<DirtyThreat, 96>;
 
 struct DirtyThreats {
     DirtyThreatList list;
+    bool            pending = false;  // still to be listed, see Position::list_threats()
 };
 
 struct DirtyPawnPairs {
