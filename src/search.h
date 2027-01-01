@@ -82,7 +82,7 @@ struct PVMoves: public ValueList<Move, MAX_PLY + 1> {
     }
 };
 
-constexpr int INST_NSH = 24;
+constexpr int INST_NSH = 20;
 
 // Stack struct keeps track of the information we need to remember from nodes
 // shallower and deeper in the tree during the search. Each search thread has
@@ -108,6 +108,7 @@ struct Stack {
     Value                     evalRecord;
     int                       instRaw, instCplx, instFlags;
     int                       instEval[INST_NSH];
+    i16                       instF[32];
 };
 
 

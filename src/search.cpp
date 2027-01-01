@@ -1017,6 +1017,9 @@ Value Search::Worker::search(
         if ((ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER))
             && (cutNode == (ttData.value >= beta) || depth > 4))
         {
+            if (!ss->inCheck && !(ttData.value >= beta && ttCapture))
+                Inst::ttcut(*this, pos, ss, ttData.value, ttData.value >= beta, ttData.depth);
+
             // If the ttMove is quiet, update move sorting heuristics on TT hit
             if (ttData.move && ttData.value >= beta)
             {

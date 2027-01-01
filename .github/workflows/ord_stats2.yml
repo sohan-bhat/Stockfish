@@ -1,8 +1,8 @@
-name: Order stats
+name: Order stats 2
 on:
   push:
     branches:
-      - ci-ord-stats
+      - ci-ord-stats2
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
         include:
           - nodes: 150000
             minutes: 20
-          - nodes: 1000000
+          - nodes: 800000
             minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -33,7 +33,7 @@ jobs:
           mkdir -p /tmp/benchinst
           INST_DIR=/tmp/benchinst ../tests/signature.sh 2828018
           INST_DIR=/tmp/benchinst ./stockfish bench 2>&1 | tail -3
-          cat /tmp/benchinst/cnt_*.txt | grep -E "mismatch|nodes|repS|fh1" | head -20
+          cat /tmp/benchinst/cnt_*.txt | grep -E "mismatch|nodes|ttc|fh1" | head -20
       - name: Tools
         run: |
           curl -sL -o book.zip https://github.com/official-stockfish/books/raw/master/UHO_Lichess_4852_v1.epd.zip

@@ -14,7 +14,7 @@ for f in sorted(glob.glob(folder + "/inst_*.txt")):
             blocks.add(block)
             if p[4] not in names:
                 names.append(p[4])
-            for i, m in enumerate(("e", "w", "c")):
+            for i, m in enumerate(("e", "w", "c", "lo", "hi")):
                 err[(p[4], m, p[2], p[3])][block] += float(p[5 + i])
         elif p[0] == "N":
             err[("N", "n", p[2], p[3])][(f, p[1])] += float(p[4])
@@ -30,10 +30,11 @@ def table(title, sets, buckets):
     n = sum(total("N", "n", sets, buckets, b) for b in blocks)
     print("\n== %s, nodes %.4g" % (title, n))
     print("%-18s %9s | change in %% of the base error, one standard error" % ("set", "mean err"))
-    base = {m: [total("base", m, sets, buckets, b) for b in blocks] for m in "ewc"}
+    kinds = ("e", "w", "c", "lo", "hi")
+    base = {m: [total("base", "w" if m in ("lo", "hi") else m, sets, buckets, b) for b in blocks] for m in kinds}
     for k in names:
         cols = []
-        for m in "ewc":
+        for m in kinds:
             x = [total(k, m, sets, buckets, b) for b in blocks]
             sb, sx = sum(base[m]), sum(x)
             if sb == 0:
@@ -42,7 +43,7 @@ def table(title, sets, buckets):
             r = sx / sb
             g = len(blocks)
             var = sum((a - r * c) ** 2 for a, c in zip(x, base[m])) * g / max(g - 1, 1)
-            cols.append("%s %+7.3f +- %.3f" % ({"e": "units", "w": "score", "c": "side"}[m], 100 * (r - 1), 100 * math.sqrt(var) / sb))
+            cols.append("%s %+7.3f +- %.3f" % ({"e": "units", "w": "score", "c": "side", "lo": "score at 0.80", "hi": "score at 1.25"}[m], 100 * (r - 1), 100 * math.sqrt(var) / sb))
             if m == "e":
                 mean = sx / max(n, 1)
         print("%-18s %9.3f | %s" % (k, mean, " | ".join(cols)))
@@ -114,5 +115,6 @@ for i, n in enumerate((1, 2, 3, 4, 6)):
     h = c("chH", i)
     t = sum(h)
     print("   sizes in thousands", " ".join("%.3f" % (x / t) for x in h))
+print("table cutoffs [depth bucket][no error, error]", ["%.4g" % x for x in c("ttc")])
 g = c("quiet")
 print("quiet updates %.4g" % g[0], "main %.0f pawn %.0f bonus %.0f continuation sum %.0f" % tuple(g[i] / g[0] for i in (1, 2, 3, 4)), "same sign main and pawn %.3f, main and continuation %.3f, bonus above zero %.3f" % (g[5] / g[0], g[6] / g[0], g[7] / g[0]))

@@ -31,21 +31,20 @@ using Search::Worker;
 constexpr int NSH = Search::INST_NSH;
 
 struct Cfg {
-    const char* name       = "";
-    int         fresh      = 0;  // 1 needs the fresh error to agree, 2 learns from the fresh error
-    int         cap        = 0;  // 1 learns from losing captures too, 2 from all captures
-    bool        rep        = false;
-    int         r50        = 0;  // 1 sixteen buckets for all keys, 2 four buckets for pawns
-    bool        sign       = false;
-    bool        flags      = false;
-    bool        complexity = false;
-    bool        oldCont    = false;
-    int         split      = 0;  // 1 none, 2 minor by queens, 3 non-pawn by enemy queen, 4 pawn by rooks
-    int         extra      = 0;  // 1 threats, 2 and 3 key difference, 4 pawns with kings
-    int         scale      = 1024;
-    int         lr         = 1024;
-    int         logSize    = 17;
-    bool        none       = false;
+    const char* name     = "";
+    bool        fresh    = false;  // learn from the error that is left at the end of the node
+    int         rep      = 0;      // 1 all, 2 error at most 100, 3 a quarter, 4 depth 6 and more
+    bool        ttcut    = false;  // learn at transposition table cutoffs
+    int         pawnKey  = 0;      // 1 pawns with kings
+    int         minorKey = 0;      // 1 pawns with kings, 2 threatened pieces
+    bool        wings    = false;  // split the pawn entry by the wings of the kings too
+    int         extra    = 0;      // 1 threatened pieces, 2 pawns with kings
+    int         scale    = 1024;
+    int         kdN      = 0;  // number of position differences that replace the move pairs
+    int         kdOff[4] = {};
+    int         kdW[4]   = {};
+    int         kdB[4]   = {};
+    int         kdLog    = 17;
 };
 
 inline std::array<Cfg, NSH> make_cfg() {
@@ -57,33 +56,46 @@ inline std::array<Cfg, NSH> make_cfg() {
         c[i].name = n;
         return c[i++];
     };
+    const auto kd = [](Cfg& g, std::vector<std::array<int, 3>> v, int log) {
+        for (auto& a : v)
+        {
+            g.kdOff[g.kdN] = a[0];
+            g.kdW[g.kdN]   = a[1];
+            g.kdB[g.kdN]   = a[2];
+            ++g.kdN;
+        }
+        g.kdLog = log;
+    };
+    const std::vector<std::array<int, 3>> d246 = {{2, 8335, 124}, {4, 8337, 70}, {6, 6237, 32}};
     add("base");
-    add("gate_fresh").fresh       = 1;
-    add("fresh").fresh            = 2;
-    add("cap_losing").cap         = 1;
-    add("cap_all").cap            = 2;
-    add("rep").rep                = true;
-    add("r50_16").r50             = 1;
-    add("r50_pawn4").r50          = 2;
-    add("sign").sign              = true;
-    add("cont_flags").flags       = true;
-    add("complexity").complexity  = true;
-    add("no_cont6").oldCont       = true;
-    add("no_queen_split").split   = 1;
-    add("size19").logSize         = 19;
-    add("split_minor_q").split    = 2;
-    add("split_np_enemy_q").split = 3;
-    add("split_pawn_rook").split  = 4;
-    for (int e = 1; e <= 4; ++e)
-    {
-        constexpr const char* N[] = {"", "x_threats", "x_diff2", "x_diff4", "x_pawnkings"};
-        Cfg&                  g   = add(N[e]);
-        g.extra                   = e;
-        g.scale                   = 920;
-    }
-    add("lr_080").lr = 819;
-    add("lr_125").lr = 1280;
-    add("none").none = true;
+    add("fresh").fresh     = true;
+    add("rep_clip").rep    = 2;
+    add("rep_quarter").rep = 3;
+    add("rep_deep").rep    = 4;
+    add("ttcut").ttcut     = true;
+    kd(add("kd246_15"), d246, 15);
+    kd(add("kd246_17"), d246, 17);
+    kd(add("kd246_17_w150"), {{2, 12500, 124}, {4, 12500, 70}, {6, 9350, 32}}, 17);
+    kd(add("kd124_17"), {{1, 6237, 64}, {2, 8335, 124}, {4, 8337, 70}}, 17);
+    kd(add("kd1246_17"), {{1, 6237, 64}, {2, 8335, 124}, {4, 8337, 70}, {6, 6237, 32}}, 17);
+    kd(add("kd24_17"), {{2, 11000, 124}, {4, 11000, 100}}, 17);
+    Cfg& a     = add("x_pawnkings");
+    a.extra    = 2;
+    a.scale    = 920;
+    add("pk_for_pawn").pawnKey   = 1;
+    add("pk_for_minor").minorKey = 1;
+    add("pawn_wings").wings      = true;
+    Cfg& b     = add("x_threats");
+    b.extra    = 1;
+    b.scale    = 920;
+    add("thr_for_minor").minorKey = 2;
+    Cfg& d     = add("fresh_kd246");
+    d.fresh    = true;
+    kd(d, d246, 17);
+    Cfg& e     = add("fresh_kd246_pk");
+    e.fresh    = true;
+    e.minorKey = 1;
+    kd(e, d246, 17);
     if (i != NSH)
         std::abort();
     return c;
@@ -92,20 +104,25 @@ inline std::array<Cfg, NSH> make_cfg() {
 inline const std::array<Cfg, NSH> cfg = make_cfg();
 
 struct Bundle {
-    i16 pawn[4], minor[2], np[2][2], extra;
+    i16 pawn[8], minor, np[2], extra;
 };
 
 struct Set {
     std::vector<Bundle> uni;
-    std::vector<i16>    cont;
+    std::vector<i16>    cont, kd;
 };
 
 inline std::vector<Set> sets;
 
+// Tables of single features. They learn with the bonus of the base.
+constexpr int NF    = 18;
+constexpr int FBASE = 7;
+inline std::vector<i16> ft[NF];
+
 struct Keys {
-    Key  pawn, minor, np[2], extra[5];
-    int  q, oq[2], rk, b50, c50;
-    int  ci[3], mt, fl;
+    Key  pawn, minor, np[2], pk, thr, diff[7], f[NF];
+    int  q, wing;
+    int  ci[3], mt;
     bool ok;
 };
 
@@ -119,28 +136,40 @@ inline u64 mix(u64 k) {
 }
 
 inline Keys make_keys(const Worker& w, const Position& pos, const Stack* ss) {
-    Keys        x{};
-    const Color us  = pos.side_to_move();
-    const Move  m   = (ss - 1)->currentMove;
-    const int   r   = pos.rule50_count();
-    const auto  stm = [&](u64 k) { return Key((mix(k) & ~u64(1)) ^ u64(us)); };
+    Keys         x{};
+    const Color  us  = pos.side_to_move();
+    const Move   m   = (ss - 1)->currentMove;
+    const auto   stm = [&](u64 k) { return Key((mix(k) & ~u64(1)) ^ u64(us)); };
+    const Square wk = pos.square<KING>(WHITE), bk = pos.square<KING>(BLACK);
 
     x.pawn      = pos.pawn_key();
     x.minor     = pos.minor_piece_key();
     x.np[WHITE] = pos.non_pawn_key(WHITE);
     x.np[BLACK] = pos.non_pawn_key(BLACK);
-    x.extra[1]  = stm(u64(pos.threats_by(ALL_PIECES) & pos.pieces(us)));
-    x.extra[2]  = stm(u64(pos.diff_key(2)));
-    x.extra[3]  = stm(u64(pos.diff_key(4)));
-    x.extra[4] =
-      stm(u64(pos.pawn_key()) ^ mix(u64(pos.square<KING>(WHITE)) * 64 + u64(pos.square<KING>(BLACK)) + 1));
-    x.q         = bool(pos.pieces(QUEEN));
-    x.oq[WHITE] = bool(pos.pieces(BLACK, QUEEN));
-    x.oq[BLACK] = bool(pos.pieces(WHITE, QUEEN));
-    x.rk        = bool(pos.pieces(ROOK));
-    x.b50       = std::clamp((r - 8) / 8, 0, 15);
-    x.c50       = r < 10 ? 0 : r < 24 ? 1 : r < 50 ? 2 : 3;
-    x.ok        = m.is_ok();
+    x.pk        = stm(u64(pos.pawn_key()) ^ mix(u64(wk) * 64 + u64(bk) + 1));
+    x.thr       = stm(u64(pos.threats_by(ALL_PIECES) & pos.pieces(us)));
+    for (int n = 1; n <= 6; ++n)
+        x.diff[n] = Key(mix(u64(pos.diff_key(n))));
+    x.q    = bool(pos.pieces(QUEEN));
+    x.wing = (int(wk) & 7) / 4 * 2 + (int(bk) & 7) / 4 * 4;
+    x.ok   = m.is_ok();
+
+    const Square ok = us == WHITE ? wk : bk;
+    const u64    r = u64(pos.pieces(ROOK)), q = u64(pos.pieces(QUEEN));
+    const int    r50 = pos.rule50_count();
+    int          i   = FBASE;
+    x.f[i++]         = x.pk;
+    x.f[i++]         = x.thr;
+    x.f[i++]         = x.diff[1];
+    x.f[i++]         = x.diff[2];
+    x.f[i++]         = x.diff[3];
+    x.f[i++]         = x.diff[4];
+    x.f[i++]         = x.diff[6];
+    x.f[i++]         = stm(u64(pos.material_key()));
+    x.f[i++]         = stm(mix(r + 1) ^ mix(q + 2) ^ mix(u64(wk) * 64 + u64(bk) + 3));
+    x.f[i++]         = stm(u64(pos.pawn_key()) ^ mix(u64(ok) + 1));
+    x.f[i++] = stm(u64(pos.pawn_key()) ^ mix(r50 < 10 ? 1 : r50 < 24 ? 2 : r50 < 50 ? 3 : 4));
+
     if (x.ok)
     {
         const auto* first = &w.continuationCorrectionHistory[NO_PIECE][0];
@@ -148,65 +177,45 @@ inline Keys make_keys(const Worker& w, const Position& pos, const Stack* ss) {
         x.ci[1]           = int((ss - 4)->continuationCorrectionHistory - first);
         x.ci[2]           = int((ss - 6)->continuationCorrectionHistory - first);
         x.mt              = int(pos.piece_on(m.to_sq())) * 64 + int(m.to_sq());
-        x.fl              = (ss - 1)->instFlags;
     }
     return x;
 }
 
-inline Bundle& uni(int k, Key key, int b) {
-    const usize n = usize(1) << cfg[k].logSize;
-    return sets[k].uni[usize(key & (n - 1)) + usize(b) * n];
-}
+constexpr usize UNI = usize(1) << 17;
+
+inline Bundle& uni(int k, Key key) { return sets[k].uni[usize(key & (UNI - 1))]; }
 
 inline i16& ct(int k, const Keys& x, int i) {
-    const bool f = cfg[k].flags;
-    return sets[k].cont[(usize(x.ci[i]) * 1024 + usize(x.mt)) * (f ? 4 : 1) + usize(f ? x.fl : 0)];
+    return sets[k].cont[usize(x.ci[i]) * 1024 + usize(x.mt)];
 }
 
-inline int sg(const Cfg& c, Key k) { return c.sign && (k >> 63) ? -1 : 1; }
+inline i16& kde(int k, const Keys& x, int i) {
+    return sets[k].kd[usize(x.diff[cfg[k].kdOff[i]] & ((u64(1) << cfg[k].kdLog) - 1))];
+}
 
 struct Slot {
     i16* e[5];
-    int  s[5];
-    int  n;
 };
 
 inline Slot slots(int k, const Keys& x) {
-    const Cfg& c  = cfg[k];
-    const int  b  = c.r50 == 1 ? x.b50 : 0;
-    const int  bp = c.r50 == 2 ? x.c50 : b;
+    const Cfg& c = cfg[k];
     Slot       t{};
-    t.e[0] = &uni(k, x.pawn, bp).pawn[c.split == 1 ? 0 : c.split == 4 ? x.q + 2 * x.rk : x.q];
-    t.s[0] = sg(c, x.pawn);
-    t.e[1] = &uni(k, x.minor, b).minor[c.split == 2 ? x.q : 0];
-    t.s[1] = sg(c, x.minor);
-    for (Color col : {WHITE, BLACK})
-    {
-        t.e[2 + col] = &uni(k, x.np[col], b).np[col][c.split == 3 ? x.oq[col] : 0];
-        t.s[2 + col] = sg(c, x.np[col]);
-    }
-    t.n = 4;
+    t.e[0] = &uni(k, c.pawnKey ? x.pk : x.pawn).pawn[x.q + (c.wings ? x.wing : 0)];
+    t.e[1] = &uni(k, c.minorKey == 1 ? x.pk : c.minorKey == 2 ? x.thr : x.minor).minor;
+    t.e[2] = &uni(k, x.np[WHITE]).np[WHITE];
+    t.e[3] = &uni(k, x.np[BLACK]).np[BLACK];
     if (c.extra)
-    {
-        t.e[4] = &uni(k, x.extra[c.extra], 0).extra;
-        t.s[4] = 1;
-        t.n    = 5;
-    }
+        t.e[4] = &uni(k, c.extra == 1 ? x.thr : x.pk).extra;
     return t;
 }
 
 inline int value(int k, const Keys& x) {
     const Cfg& c = cfg[k];
-    if (c.none)
-        return 0;
     const Slot t = slots(k, x);
-    i64 v = 14120 * (*t.e[0] * t.s[0]) + 9650 * (*t.e[1] * t.s[1])
-          + 12401 * (*t.e[2] * t.s[2] + *t.e[3] * t.s[3]);
-    if (c.oldCont)
-    {
-        v += x.ok ? 8336 * (ct(k, x, 0) + ct(k, x, 1)) : 54650;
-        v = v * 1138 / 1024;
-    }
+    i64        v = 14120 * *t.e[0] + 9650 * *t.e[1] + 12401 * (*t.e[2] + *t.e[3]);
+    if (c.kdN)
+        for (int i = 0; i < c.kdN; ++i)
+            v += c.kdW[i] * kde(k, x, i);
     else
         v += x.ok ? 8335 * ct(k, x, 0) + 8337 * ct(k, x, 1) + 6237 * ct(k, x, 2) : 76511;
     if (c.extra)
@@ -222,23 +231,25 @@ inline void upd(i16& e, int bonus) {
 
 inline void update(int k, const Keys& x, int bonus) {
     const Cfg& c = cfg[k];
-    if (c.none)
-        return;
-    bonus        = bonus * c.lr / 1024;
     const Slot t = slots(k, x);
-    upd(*t.e[0], bonus * t.s[0]);
-    upd(*t.e[1], bonus * 144 / 128 * t.s[1]);
-    upd(*t.e[2], bonus * 179 / 128 * t.s[2]);
-    upd(*t.e[3], bonus * 179 / 128 * t.s[3]);
+    upd(*t.e[0], bonus);
+    upd(*t.e[1], bonus * 144 / 128);
+    upd(*t.e[2], bonus * 179 / 128);
+    upd(*t.e[3], bonus * 179 / 128);
     if (c.extra)
         upd(*t.e[4], bonus * 144 / 128);
-    if (x.ok)
+    if (c.kdN)
+        for (int i = 0; i < c.kdN; ++i)
+            upd(kde(k, x, i), bonus * c.kdB[i] / 128);
+    else if (x.ok)
     {
         upd(ct(k, x, 0), bonus * 124 / 128);
         upd(ct(k, x, 1), bonus * 70 / 128);
-        if (!c.oldCont)
-            upd(ct(k, x, 2), bonus * 32 / 128);
+        upd(ct(k, x, 2), bonus * 32 / 128);
     }
+    if (k == 0)
+        for (int i = FBASE; i < NF; ++i)
+            upd(ft[i][usize(x.f[i] & (UNI - 1))], bonus);
 }
 
 inline int corrected(int k, const Keys& x, int raw) {
@@ -252,6 +263,7 @@ inline int bucket(int d) { return d <= 2 ? 0 : d <= 5 ? 1 : d <= 9 ? 2 : 3; }
 struct Acc {
     double e, w;
     u64    c;
+    double lo, hi;
 };
 inline Acc acc[NSH][2][4];
 inline u64 accN[2][4];
@@ -263,7 +275,7 @@ inline double repE[4];
 inline u64    fh[2][4], fh1[2][4], fhIdx[2][4];
 inline u64    mv[8][8][4][2];
 inline u64    qs[12];
-inline u64    flb[2][3][4], evd[2][4];
+inline u64    flb[2][3][4], evd[2][4], ttc[4][2];
 inline u64    flip[2][4][2];
 inline double flipW[2][4][2];
 inline u64    capBest[4][3];
@@ -325,6 +337,7 @@ inline void totals() {
     for (auto& h : chH)
         row("chH", h, 32);
     row("quiet", &qu.n, 8);
+    row("ttc", &ttc[0][0], 8);
     std::fclose(f);
 }
 
@@ -352,9 +365,10 @@ inline void flush_block() {
             std::fprintf(out(), "N %llu %d %d %llu\n", (unsigned long long) games, s, b,
                          (unsigned long long) accN[s][b]);
             for (int k = 0; k < NSH; ++k)
-                std::fprintf(out(), "E %llu %d %d %s %.1f %.4f %llu\n", (unsigned long long) games, s,
-                             b, cfg[k].name, acc[k][s][b].e, acc[k][s][b].w,
-                             (unsigned long long) acc[k][s][b].c);
+                std::fprintf(out(), "E %llu %d %d %s %.1f %.4f %llu %.4f %.4f\n",
+                             (unsigned long long) games, s, b, cfg[k].name, acc[k][s][b].e,
+                             acc[k][s][b].w, (unsigned long long) acc[k][s][b].c, acc[k][s][b].lo,
+                             acc[k][s][b].hi);
         }
     std::fflush(out());
     for (auto& a : acc)
@@ -372,22 +386,18 @@ inline void clear() {
     sets.resize(NSH);
     for (int k = 0; k < NSH; ++k)
     {
-        const Cfg&  c = cfg[k];
-        const usize n = (usize(1) << c.logSize) * (c.r50 == 1 ? 16 : c.r50 == 2 ? 4 : 1);
-        Bundle      b;
+        Bundle b;
         for (i16& v : b.pawn)
             v = -5;
-        for (i16& v : b.minor)
-            v = -5;
-        for (auto& a : b.np)
-            for (i16& v : a)
-                v = -5;
-        b.extra = 0;
-        sets[k].uni.assign(n, b);
-        sets[k].cont.assign(usize(1024) * 1024 * (c.flags ? 4 : 1), i16(5));
+        b.minor = b.np[0] = b.np[1] = -5;
+        b.extra                     = 0;
+        sets[k].uni.assign(UNI, b);
+        sets[k].cont.assign(cfg[k].kdN ? 1 : usize(1024) * 1024, i16(5));
+        sets[k].kd.assign(cfg[k].kdN ? usize(1) << cfg[k].kdLog : 1, i16(0));
     }
+    for (int i = FBASE; i < NF; ++i)
+        ft[i].assign(UNI, i16(0));
 }
-
 
 // The corrected evaluations of all sets at the start of a node
 inline void enter(const Worker& w, const Position& pos, Stack* ss, int raw, int eval) {
@@ -398,6 +408,15 @@ inline void enter(const Worker& w, const Position& pos, Stack* ss, int raw, int 
     for (int k = 0; k < NSH; ++k)
         ss->instEval[k] = corrected(k, x, raw);
     mismatch += ss->instEval[0] != int(ss->staticEval);
+
+    const Slot t   = slots(0, x);
+    i16*       f   = ss->instF;
+    for (int i = 0; i < 4; ++i)
+        f[i] = *t.e[i];
+    for (int i = 0; i < 3; ++i)
+        f[4 + i] = x.ok ? ct(0, x, i) : i16(0);
+    for (int i = FBASE; i < NF; ++i)
+        f[i] = ft[i][usize(x.f[i] & (UNI - 1))];
 }
 
 inline void repetition(const Worker& w, const Position& pos, Stack* ss, int depth, int raw) {
@@ -407,11 +426,34 @@ inline void repetition(const Worker& w, const Position& pos, Stack* ss, int dept
     ++repS[b][e < -300 ? 1 : e < -100 ? 2 : e < -30 ? 3 : e < 0 ? 4 : e < 30 ? 5 : 6];
     repE[b] += std::max(-e, 0);
     for (int k = 0; k < NSH; ++k)
-        if (cfg[k].rep)
+        if (const int r = cfg[k].rep)
         {
-            const int v = corrected(k, x, raw);
-            if (v < 0)
-                update(k, x, 1057 * std::min(-v * depth * 12 / 128, 256) / 1024);
+            int v = corrected(k, x, raw);
+            if (v >= 0 || (r == 4 && depth < 6))
+                continue;
+            if (r == 2)
+                v = std::max(v, -100);
+            const int bonus = 1057 * std::min(-v * depth * 12 / 128, 256) / 1024;
+            update(k, x, r == 3 ? bonus / 4 : bonus);
+        }
+}
+
+// A value of the transposition table ends the node
+inline void
+ttcut(const Worker& w, const Position& pos, const Stack* ss, int v, bool lower, int depth) {
+    if (std::abs(v) >= VALUE_TB_WIN_IN_MAX_PLY)
+        return;
+    const Keys x = make_keys(w, pos, ss);
+    for (int k = 0; k < NSH; ++k)
+        if (cfg[k].ttcut)
+        {
+            const int e = ss->instEval[k];
+            ++ttc[bucket(depth)][(v > e) == lower];
+            if ((v > e) != lower)
+                continue;
+            const int bonus = std::clamp((v - e) * depth * (lower ? 12 : 19) / 128,
+                                         -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
+            update(k, x, bonus / 2);
         }
 }
 
@@ -419,10 +461,8 @@ inline void multicut(const Worker& w, const Position& pos, const Stack* ss, int 
     const Keys x = make_keys(w, pos, ss);
     for (int k = 0; k < NSH; ++k)
     {
-        const int old = ss->instEval[k];
-        const int now = cfg[k].fresh ? corrected(k, x, ss->instRaw) : old;
-        const int e   = cfg[k].fresh == 2 ? now : old;
-        if (v > e && v > now)
+        const int e = cfg[k].fresh ? corrected(k, x, ss->instRaw) : ss->instEval[k];
+        if (v > e)
             update(k, x, std::min((v - e) * 755 / 1024, 274));
     }
 }
@@ -446,6 +486,26 @@ inline void compare(const Stack* ss, int v, int bound, bool cap, int beta, int d
             a.w += std::abs(sv - sigmoid(e));
         }
         a.c += (e >= beta) != (v >= beta);
+        // The same correction a fifth smaller and a quarter larger
+        const int lo = ss->instRaw + (e - ss->instRaw) * 4 / 5;
+        const int hi = ss->instRaw + (e - ss->instRaw) * 5 / 4;
+        if (((bound & 1) && v > lo) || ((bound & 2) && v < lo))
+            a.lo += std::abs(sv - sigmoid(lo));
+        if (((bound & 1) && v > hi) || ((bound & 2) && v < hi))
+            a.hi += std::abs(sv - sigmoid(hi));
+    }
+
+    static u64 tick = 0;
+    if (++tick % 1009 == 0 && std::abs(v) < 2000 && std::abs(ss->instRaw) < 2000)
+    {
+        static FILE* f = std::fopen(file_name("smp").c_str(), "wb");
+        if (f)
+        {
+            i16 r[8 + NF] = {i16(ss->instRaw), i16(v), i16(std::clamp(beta, -32000, 32000)),
+                             i16(bound), i16(depth), i16(cap), i16(ss->instCplx), i16(games)};
+            std::copy(ss->instF, ss->instF + NF, r + 8);
+            std::fwrite(r, sizeof(r), 1, f);
+        }
     }
 }
 
@@ -472,24 +532,15 @@ learn(const Worker& w, const Position& pos, const Stack* ss, Move best, int v, i
         }
     }
 
+    if (cap)
+        return;
     for (int k = 0; k < NSH; ++k)
     {
-        const Cfg& c = cfg[k];
-        if (cap && !(c.cap == 2 || (c.cap == 1 && losing)))
+        const int e = cfg[k].fresh ? corrected(k, x, ss->instRaw) : ss->instEval[k];
+        if ((v > e) != bool(best))
             continue;
-        const int old = ss->instEval[k];
-        const int now = c.fresh ? corrected(k, x, ss->instRaw) : old;
-        const int e   = c.fresh == 2 ? now : old;
-        if ((v > e) != bool(best) || (v > now) != bool(best))
-            continue;
-        int bonus;
-        if (c.complexity)
-            bonus = std::clamp(int((v - e) * depth * (best ? 12 : 19) / 128
-                                   * (1.0 + std::log2(ss->instCplx + 1.0) / 10.0) / 1.2),
-                               -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-        else
-            bonus = std::clamp((v - e) * depth * (best ? 12 : 19) / 128,
-                               -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
+        const int bonus = std::clamp((v - e) * depth * (best ? 12 : 19) / 128,
+                                     -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
         update(k, x, 1057 * bonus / 1024);
     }
 }
