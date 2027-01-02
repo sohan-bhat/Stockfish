@@ -998,6 +998,15 @@ Value Search::Worker::search(
         if ((ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER))
             && (cutNode == (ttData.value >= beta) || depth > 4))
         {
+            // The TT value is a search result too, so learn from its error at half weight
+            if (!ss->inCheck && !is_decisive(ttData.value) && !(ttCapture && ttData.value >= beta)
+                && (ttData.value > ss->staticEval) == (ttData.value >= beta))
+                update_correction_history(pos, ss, *this,
+                                          std::clamp((ttData.value - ss->staticEval) * ttData.depth
+                                                       * (ttData.value >= beta ? 12 : 19) / 256,
+                                                     -CORRECTION_HISTORY_LIMIT / 8,
+                                                     CORRECTION_HISTORY_LIMIT / 8));
+
             // If the ttMove is quiet, update move sorting heuristics on TT hit
             if (ttData.move && ttData.value >= beta)
             {
