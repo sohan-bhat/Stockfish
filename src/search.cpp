@@ -120,7 +120,8 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
             + 6237 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
           : 76511;
 
-    return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
+    const int cv = 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
+    return sw(S_KP) ? cv / 1024 * 920 + 10000 * shared.king_pawn_entry(pos).kingPawn : cv;
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -147,6 +148,8 @@ void update_correction_history(const Position& pos,
     shared.minor_piece_correction_entry(pos).minor << bonus * 144 / 128;
     shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite << bonus * nonPawnWeight / 128;
     shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack << bonus * nonPawnWeight / 128;
+    if (sw(S_KP))
+        shared.king_pawn_entry(pos).kingPawn << bonus * 144 / 128;
 
     if (m.is_ok())
     {
@@ -852,6 +855,17 @@ Value Search::Worker::search(
     // Check if we have an upcoming move that draws by repetition
     if (!rootNode && alpha < VALUE_DRAW && pos.upcoming_repetition(ss->ply))
     {
+        if (sw(S_REP) && !ss->excludedMove && !pos.checkers())
+        {
+            const Value v =
+              to_corrected_static_eval(evaluate(pos), correction_value(*this, pos, ss));
+            COUNT(v < VALUE_DRAW, 5);
+            if (v < VALUE_DRAW)
+                update_correction_history(pos, ss, *this,
+                                          std::min(std::min(-v, 100) * depth * 12 / 128,
+                                                   CORRECTION_HISTORY_LIMIT / 4));
+        }
+
         alpha = value_draw(nodes);
         if (alpha >= beta)
             return alpha;
@@ -866,6 +880,7 @@ Value Search::Worker::search(
 
     SearchedList capturesSearched;
     SearchedList quietsSearched;
+    SearchedList refuted;
 
     // Step 1. Initialize node
     ss->inCheck   = pos.checkers();
@@ -997,6 +1012,18 @@ Value Search::Worker::search(
         if ((ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER))
             && (cutNode == (ttData.value >= beta) || depth > 4))
         {
+            COUNT(sw(S_TTC) && !ss->inCheck && !(ttData.value >= beta && ttCapture)
+                    && (ttData.value > ss->staticEval) == (ttData.value >= beta),
+                  2);
+            // The table value is a search result too, so learn the error of the static eval from it
+            if (sw(S_TTC) && !ss->inCheck && !(ttData.value >= beta && ttCapture)
+                && (ttData.value > ss->staticEval) == (ttData.value >= beta))
+                update_correction_history(
+                  pos, ss, *this,
+                  std::clamp(int(ttData.value - ss->staticEval) * ttData.depth
+                               * (ttData.value >= beta ? 12 : 19) / 256,
+                             -CORRECTION_HISTORY_LIMIT / 8, CORRECTION_HISTORY_LIMIT / 8));
+
             // If the ttMove is quiet, update move sorting heuristics on TT hit
             if (ttData.move && ttData.value >= beta)
             {
@@ -1213,6 +1240,9 @@ Value Search::Worker::search(
 
             undo_move(pos, move);
 
+            if (sw(S_PCB) && value < beta && refuted.size() < SEARCHEDLIST_CAPACITY)
+                refuted.push_back(move);
+
             if (value >= probCutBeta)
             {
                 // Save ProbCut data into transposition table
@@ -1240,6 +1270,9 @@ moves_loop:  // When in check, search starts here
 
     MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
                   &sharedHistory, ss->ply);
+    COUNT(refuted.size() > 0, 7);
+    if (refuted.size())
+        mp.refuted = &refuted;
 
     value = bestValue;
 
@@ -1621,6 +1654,9 @@ moves_loop:  // When in check, search starts here
                 }
                 else
                 {
+                    COUNT(moveCount == 1, 0);
+                    if (!capture)
+                        COUNT(moveCount == 1, 1);
                     // (*Scaler) Infrequent and small updates scale well
                     ss->cutoffCnt += (extension < 2) || PvNode;
                     break;  // Fail high
@@ -1724,11 +1760,18 @@ moves_loop:  // When in check, search starts here
 
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
-    if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
-        && (bestValue > ss->staticEval) == bool(bestMove))
+    const Value staticEval = sw(S_FRESH) && !ss->inCheck && !excludedMove
+                             ? to_corrected_static_eval(unadjustedStaticEval,
+                                                        correction_value(*this, pos, ss))
+                             : ss->staticEval;
+    if (!ss->inCheck
+        && !(bestMove && pos.capture(bestMove) && !(sw(S_CAPL) && !pos.see_ge(bestMove)))
+        && (bestValue > staticEval) == bool(bestMove))
     {
+        COUNT(staticEval != ss->staticEval, 3);
+        COUNT(bestMove && pos.capture(bestMove), 6);
         auto bonus =
-          std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
+          std::clamp(int(bestValue - staticEval) * depth * (bestMove ? 12 : 19) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
         update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
     }
@@ -1765,6 +1808,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     Move  move, bestMove;
     Value bestValue, value, futilityBase;
     int   moveCount;
+    int   seeMargin = 74;
 
     // Step 1. Initialize node
     if (PvNode)
@@ -1834,6 +1878,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             alpha = bestValue;
 
         futilityBase = ss->staticEval + 316;
+        if (sw(S_QSM))
+            seeMargin += std::min(std::abs(correctionValue) / 131072, 64);
     }
 
     const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
@@ -1886,11 +1932,12 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             }
 
             // Skip non-captures
-            if (!capture)
+            if (!capture
+                && !(sw(S_QTM) && !PvNode && move == ttData.move && (ttData.bound & BOUND_LOWER)))
                 continue;
 
             // Do not search moves with bad enough SEE values
-            if (!pos.see_ge(move, -74))
+            if (!pos.see_ge(move, -seeMargin))
                 continue;
         }
 
@@ -1901,6 +1948,9 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         undo_move(pos, move);
 
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
+
+        if (!capture && !ss->inCheck)
+            COUNT(value >= beta, 4);
 
         // Step 8. Check for a new best move
         if (value > bestValue)
@@ -2084,6 +2134,10 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
       {{1, 511}, {2, 345}, {3, 151}, {4, 257}, {6, 203}}};
 
     int positiveCount = 0;
+    int base          = 0;
+
+    for (const auto [i, weight] : conthist_bonuses)
+        base += (*(ss - i)->continuationHistory)[pc][to];
 
     for (const auto [i, weight] : conthist_bonuses)
     {
@@ -2099,7 +2153,11 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 
             // Scale up the update for consistently positive history
             const int multiplier = 96 + 5 * positiveCount;
-            historyEntry << bonus * weight * multiplier / 65536 + 73 * (i < 2);
+            const int b = bonus * weight * multiplier / 65536 + 73 * (i < 2);
+            if (sw(S_DECAY))
+                historyEntry.update(b, (historyEntry + base / 5) / 2);
+            else
+                historyEntry << b;
         }
     }
 }

@@ -1068,6 +1068,8 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         prefetch(&history->minor_piece_correction_entry(*this));
         prefetch(&history->nonpawn_correction_entry<WHITE>(*this));
         prefetch(&history->nonpawn_correction_entry<BLACK>(*this));
+        if (sw(S_KP))
+            prefetch(&history->king_pawn_entry(*this));
     }
 
     // Move the piece. The tricky Chess960 castling is handled earlier

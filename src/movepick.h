@@ -54,6 +54,8 @@ class MovePicker {
     Move next_move();
     void skip_quiet_moves();
 
+    const ValueList<Move, 32>* refuted = nullptr;
+
    private:
     template<typename Pred>
     Move select(Pred);

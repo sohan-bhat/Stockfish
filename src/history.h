@@ -47,6 +47,27 @@ static_assert((PAWN_HISTORY_BASE_SIZE & (PAWN_HISTORY_BASE_SIZE - 1)) == 0,
 static_assert((CORRHIST_BASE_SIZE & (CORRHIST_BASE_SIZE - 1)) == 0,
               "CORRHIST_BASE_SIZE has to be a power of 2");
 
+// Switches of the candidates in the self-play screen
+enum Switch {
+    S_DECAY,  // continuation histories decay with their mean
+    S_TTC,    // correction update at transposition table cutoffs
+    S_FRESH,  // correction update with the error that is left
+    S_QTM,    // quiet table move with a lower bound in qsearch
+    S_REP,    // correction update at an upcoming repetition
+    S_CAPL,   // correction update after a losing capture
+    S_KP,     // correction entry for pawns with both kings
+    S_QSM,    // qsearch exchange margin grows with the correction
+    S_PCB     // captures that failed in ProbCut are searched late
+};
+inline int  gMask = 0;
+inline bool sw(Switch s) { return gMask >> int(s) & 1; }
+
+#ifdef SCREEN_COUNT
+    #define COUNT(condition, slot) dbg_hit_on(condition, slot)
+#else
+    #define COUNT(condition, slot) ((void) 0)
+#endif
+
 // StatsEntry is the container of various numerical statistics. We use a class
 // instead of a naked value to directly call history update operator<<() on
 // the entry. The first template parameter T is the base type of the array,
@@ -74,6 +95,12 @@ struct StatsEntry {
         *this            = val + clampedBonus - val * std::abs(clampedBonus) / D;
 
         assert(std::abs(T(*this)) <= D);
+    }
+
+    // The same update with a decay that several entries share
+    void update(int bonus, int base) {
+        int clampedBonus = std::clamp(bonus, -D, D);
+        *this = T(std::clamp(T(*this) + clampedBonus - base * std::abs(clampedBonus) / D, -D, D));
     }
 };
 
@@ -163,8 +190,10 @@ struct CorrectionBundle {
     StatsEntry<T, D, true> minor;
     StatsEntry<T, D, true> nonPawnWhite;
     StatsEntry<T, D, true> nonPawnBlack;
+    StatsEntry<T, D, true> kingPawn;
 
     void fill(T val) {
+        kingPawn     = 0;
         pawn[0]      = val;
         pawn[1]      = val;
         minor        = val;
@@ -234,6 +263,15 @@ struct SharedHistories {
     template<Color c>
     const auto& nonpawn_correction_entry(const Position& pos) const {
         return correctionHistory[pos.non_pawn_key(c) & sizeMinus1];
+    }
+
+    usize king_pawn_index(const Position& pos) const {
+        return (pos.pawn_key() ^ int(pos.square<KING>(WHITE)) << 7 ^ int(pos.square<KING>(BLACK)) << 1)
+             & sizeMinus1;
+    }
+    auto&       king_pawn_entry(const Position& pos) { return correctionHistory[king_pawn_index(pos)]; }
+    const auto& king_pawn_entry(const Position& pos) const {
+        return correctionHistory[king_pawn_index(pos)];
     }
 
     UnifiedCorrectionHistory               correctionHistory;
