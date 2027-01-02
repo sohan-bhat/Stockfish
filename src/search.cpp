@@ -852,6 +852,15 @@ Value Search::Worker::search(
     // Check if we have an upcoming move that draws by repetition
     if (!rootNode && alpha < VALUE_DRAW && pos.upcoming_repetition(ss->ply))
     {
+        // We can force a draw, so learn that a static eval below it is too low
+        if (depth > 2 && beta <= VALUE_DRAW && !pos.checkers())
+        {
+            const Value v =
+              to_corrected_static_eval(evaluate(pos), correction_value(*this, pos, ss));
+            update_correction_history(pos, ss, *this,
+                                      std::clamp(-v, 0, 100) * std::min(depth, 27) * 12 / 128);
+        }
+
         alpha = value_draw(nodes);
         if (alpha >= beta)
             return alpha;
