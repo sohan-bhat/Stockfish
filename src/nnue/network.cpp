@@ -18,6 +18,7 @@
 
 #include "network.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -64,6 +65,31 @@ const unsigned int  gEmbeddedNNUESize    = 1;
 namespace Stockfish::Eval::NNUE {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+// Writes for every n-th evaluation which outputs of the feature transformer are not zero
+struct ActivationLog {
+    std::FILE* file  = nullptr;
+    u64        count = 0, every = 1;
+
+    ActivationLog() {
+        if (const char* name = std::getenv("SF_ACT_FILE"))
+            file = std::fopen(name, "ab");
+        if (const char* n = std::getenv("SF_ACT_EVERY"))
+            every = std::strtoull(n, nullptr, 10);
+    }
+    void add(const TransformedFeatureType* out) {
+        if (!file || ++count % every)
+            return;
+        u8 bits[L1 / 8] = {};
+        for (IndexType i = 0; i < L1; ++i)
+            bits[i / 8] |= u8((out[i] != 0) << (i % 8));
+        std::fwrite(bits, 1, sizeof(bits), file);
+    }
+} activationLog;
+
+}  // namespace
 
 namespace Detail {
 
@@ -155,6 +181,7 @@ Value Network::evaluate(const Position&    pos,
     const int bucket = layer_stack(pos);
 
     featureTransformer.transform(pos, accumulatorStack, cache, transformedFeatures, nnzInfo);
+    activationLog.add(transformedFeatures);
     const auto positional = network[bucket].propagate(transformedFeatures, nnzInfo);
     return static_cast<Value>(positional);
 }
