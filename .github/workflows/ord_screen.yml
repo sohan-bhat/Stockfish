@@ -32,6 +32,6 @@ jobs:
         run: bash ci/identity.sh
       - name: Debug bench
         run: |
-          for m in 0 511; do
+          for m in 0 8191; do
             printf 'setoption name Mask value %s\nbench 16 1 9 default depth\nquit\n' "$m" | timeout 900 ./debug 2>&1 | grep -E "Nodes searched|ssert|rror" || exit 1
           done

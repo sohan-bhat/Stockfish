@@ -1111,7 +1111,8 @@ Value Search::Worker::search(
         goto moves_loop;
 
     // Use static evaluation difference to improve quiet move ordering
-    if ((ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && !priorCapture)
+    if ((ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && !priorCapture
+        && !(sw(S_EVD) && ttHit && depth >= 7))
     {
         int evalDiff = std::clamp(-staticEvalDiff, -191, 177) + 60;
         mainHistory[~us][(ss - 1)->currentMove.raw()] << evalDiff * 10;
@@ -1695,6 +1696,9 @@ moves_loop:  // When in check, search starts here
             ttMoveHistory << (bestMove == ttData.move ? 948 : -786);
     }
 
+    else if (sw(S_CM) && allNode)
+    {}
+
     // Bonus for the prior quiet move that caused the fail low
     else if (!priorCapture && prevSq != SQ_NONE)
     {
@@ -1770,9 +1774,11 @@ moves_loop:  // When in check, search starts here
     {
         COUNT(staticEval != ss->staticEval, 3);
         COUNT(bestMove && pos.capture(bestMove), 6);
-        auto bonus =
-          std::clamp(int(bestValue - staticEval) * depth * (bestMove ? 12 : 19) / 128,
-                     -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
+        int bonus = int(bestValue - staticEval) * depth * (bestMove ? 12 : 19) / 128;
+        if (sw(S_CPX))
+            bonus = int(i64(bonus) * (10 + msb(1 + std::min(std::abs(eval - ss->staticEval), 1023)))
+                        / 12);
+        bonus = std::clamp(bonus, -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
         update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
     }
 
@@ -1848,7 +1854,13 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     // Step 4. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
     if (ss->inCheck)
+    {
         bestValue = futilityBase = -VALUE_INFINITE;
+        if (sw(S_QCK) && !PvNode && is_valid(ttData.value) && !is_decisive(ttData.value)
+            && (ttData.bound & BOUND_LOWER))
+            bestValue = ttData.value;
+        COUNT(bestValue != -VALUE_INFINITE, 9);
+    }
     else
     {
         const auto correctionValue = correction_value(*this, pos, ss);
@@ -1933,7 +1945,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
             // Skip non-captures
             if (!capture
-                && !(sw(S_QTM) && !PvNode && move == ttData.move && (ttData.bound & BOUND_LOWER)))
+                && !(sw(ss->inCheck ? S_QCK : S_QTM) && !PvNode && move == ttData.move
+                     && (ttData.bound & BOUND_LOWER)))
                 continue;
 
             // Do not search moves with bad enough SEE values

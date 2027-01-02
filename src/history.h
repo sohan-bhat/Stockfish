@@ -57,7 +57,11 @@ enum Switch {
     S_CAPL,   // correction update after a losing capture
     S_KP,     // correction entry for pawns with both kings
     S_QSM,    // qsearch exchange margin grows with the correction
-    S_PCB     // captures that failed in ProbCut are searched late
+    S_PCB,    // captures that failed in ProbCut are searched late
+    S_EVD,    // no eval difference update for deep nodes that are in the table
+    S_CM,     // no bonus for the prior move at expected all nodes
+    S_QCK,    // table value as a lower limit in qsearch when in check
+    S_CPX     // correction update grows with the distance of table value and eval
 };
 inline int  gMask = 0;
 inline bool sw(Switch s) { return gMask >> int(s) & 1; }
