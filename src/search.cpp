@@ -809,6 +809,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
     Inst::clear();
+    Inst::chBase = &continuationHistory[0][0][NO_PIECE][0];
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -972,7 +973,7 @@ Value Search::Worker::search(
             ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Move::none(),
                            unadjustedStaticEval, tt.generation());
 
-        Inst::enter(*this, pos, ss, unadjustedStaticEval, eval);
+        Inst::enter(*this, pos, ss, unadjustedStaticEval, eval, depth);
     }
 
     // Set up the improving flag, which is true if current static evaluation is
@@ -1460,6 +1461,15 @@ moves_loop:  // When in check, search starts here
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
+        int        instS[Inst::NCH];
+        const bool instOn = !PvNode && !excludedMove && !ss->inCheck && !capture
+                         && move != ttData.move && depth >= 3;
+        if (instOn)
+            Inst::ch_scores(ss, movedPiece, move.to_sq(),
+                            2 * mainHistory[us][move.raw()]
+                              + 2 * sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()],
+                            instS);
+
         // Step 17. Make the move
         do_move(pos, move, givesCheck, capture, *ss);
 
@@ -1598,6 +1608,9 @@ moves_loop:  // When in check, search starts here
         if (threads.stop.load(std::memory_order_relaxed))
             return VALUE_ZERO;
 
+        if (instOn)
+            Inst::ch_result(instS, instQuiets == 0 ? 0 : instQuiets < 4 ? 1 : 2,
+                            Inst::bucket(depth), value >= beta);
         if (!PvNode && !excludedMove && !ss->inCheck && move != ttData.move)
         {
             const int  db   = Inst::bucket(depth);
@@ -1736,6 +1749,7 @@ moves_loop:  // When in check, search starts here
         // they are, and what is not written stays in the caches of the other threads.
         if (!scaledBonus)
         {
+            Inst::ch_update(ss - 1, pos.piece_on(prevSq), prevSq, 0, true);
             if ((ss - 2)->currentMove.is_ok())
                 (*(ss - 2)->continuationHistory)[pos.piece_on(prevSq)][prevSq] << 73;
         }
@@ -2173,6 +2187,8 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
       {{1, 511}, {2, 345}, {3, 151}, {4, 257}, {6, 203}}};
 
     int positiveCount = 0;
+
+    Inst::ch_update(ss, pc, to, bonus, false);
 
     double iS = 0;
     int    iN = 0;

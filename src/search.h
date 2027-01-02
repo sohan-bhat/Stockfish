@@ -106,7 +106,7 @@ struct Stack {
     int                       reduction;
     int                       priorNMPFailHigh;
     Value                     evalRecord;
-    int                       instRaw, instCplx, instFlags;
+    int                       instRaw, instCplx, instFlags, instDepth;
     int                       instEval[INST_NSH];
     i16                       instF[32];
 };

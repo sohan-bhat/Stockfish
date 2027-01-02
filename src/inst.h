@@ -34,7 +34,10 @@ struct Cfg {
     const char* name     = "";
     bool        fresh    = false;  // learn from the error that is left at the end of the node
     int         rep      = 0;      // 1 all, 2 error at most 100, 3 a quarter, 4 depth 6 and more
-    bool        ttcut    = false;  // learn at transposition table cutoffs
+    int         ttcut    = 0;      // learn at transposition table cutoffs, 1 lower, 2 upper
+    int         ttw      = 512;    // weight of that update, of 1024
+    int         ds       = 0;      // correction that grows with the depth, 1 little, 2 more, 3 flat
+    int         lr       = 1024;   // learning rate
     int         pawnKey  = 0;      // 1 pawns with kings
     int         minorKey = 0;      // 1 pawns with kings, 2 threatened pieces
     bool        wings    = false;  // split the pawn entry by the wings of the kings too
@@ -66,36 +69,39 @@ inline std::array<Cfg, NSH> make_cfg() {
         }
         g.kdLog = log;
     };
-    const std::vector<std::array<int, 3>> d246 = {{2, 8335, 124}, {4, 8337, 70}, {6, 6237, 32}};
     add("base");
-    add("fresh").fresh     = true;
-    add("rep_clip").rep    = 2;
-    add("rep_quarter").rep = 3;
-    add("rep_deep").rep    = 4;
-    add("ttcut").ttcut     = true;
-    kd(add("kd246_15"), d246, 15);
-    kd(add("kd246_17"), d246, 17);
-    kd(add("kd246_17_w150"), {{2, 12500, 124}, {4, 12500, 70}, {6, 9350, 32}}, 17);
-    kd(add("kd124_17"), {{1, 6237, 64}, {2, 8335, 124}, {4, 8337, 70}}, 17);
-    kd(add("kd1246_17"), {{1, 6237, 64}, {2, 8335, 124}, {4, 8337, 70}, {6, 6237, 32}}, 17);
-    kd(add("kd24_17"), {{2, 11000, 124}, {4, 11000, 100}}, 17);
-    Cfg& a     = add("x_pawnkings");
-    a.extra    = 2;
-    a.scale    = 920;
-    add("pk_for_pawn").pawnKey   = 1;
-    add("pk_for_minor").minorKey = 1;
-    add("pawn_wings").wings      = true;
-    Cfg& b     = add("x_threats");
-    b.extra    = 1;
-    b.scale    = 920;
-    add("thr_for_minor").minorKey = 2;
-    Cfg& d     = add("fresh_kd246");
-    d.fresh    = true;
-    kd(d, d246, 17);
-    Cfg& e     = add("fresh_kd246_pk");
-    e.fresh    = true;
-    e.minorKey = 1;
-    kd(e, d246, 17);
+    add("ttcut_half").ttcut = 3;
+    const auto tt = [&](const char* n, int b, int w) {
+        Cfg& g  = add(n);
+        g.ttcut = b;
+        g.ttw   = w;
+    };
+    tt("ttcut_full", 3, 1057);
+    tt("ttcut_quarter", 3, 256);
+    tt("ttcut_lower", 1, 512);
+    tt("ttcut_upper", 2, 512);
+    add("lr_125").lr   = 1280;
+    add("lr_150").lr   = 1536;
+    add("fresh").fresh = true;
+    add("size_115").ds = 3;
+    add("depth_1").ds  = 1;
+    add("depth_2").ds  = 2;
+    const auto mixed = [&](const char* n, bool fresh, int ttcut, int ds, int extra) {
+        Cfg& g  = add(n);
+        g.fresh = fresh;
+        g.ttcut = ttcut;
+        g.ds    = ds;
+        g.extra = extra;
+        g.scale = extra ? 920 : 1024;
+    };
+    mixed("fresh_ttcut", true, 3, 0, 0);
+    mixed("fresh_depth_2", true, 0, 2, 0);
+    mixed("ttcut_depth_2", false, 3, 2, 0);
+    mixed("fresh_ttcut_d2", true, 3, 2, 0);
+    mixed("x_pawnkings", false, 0, 0, 2);
+    mixed("pk_ttcut", false, 3, 0, 2);
+    mixed("pk_all", true, 3, 2, 2);
+    mixed("x_threats", false, 0, 0, 1);
     if (i != NSH)
         std::abort();
     return c;
@@ -231,6 +237,7 @@ inline void upd(i16& e, int bonus) {
 
 inline void update(int k, const Keys& x, int bonus) {
     const Cfg& c = cfg[k];
+    bonus        = bonus * c.lr / 1024;
     const Slot t = slots(k, x);
     upd(*t.e[0], bonus);
     upd(*t.e[1], bonus * 144 / 128);
@@ -252,9 +259,15 @@ inline void update(int k, const Keys& x, int bonus) {
             upd(ft[i][usize(x.f[i] & (UNI - 1))], bonus);
 }
 
-inline int corrected(int k, const Keys& x, int raw) {
-    return std::clamp(raw + value(k, x) / 131072, int(VALUE_TB_LOSS_IN_MAX_PLY) + 1,
-                      int(VALUE_TB_WIN_IN_MAX_PLY) - 1);
+inline int size_at(int ds, int depth) {
+    const int d = std::clamp(depth, 0, 16);
+    return ds == 1 ? 230 + 8 * d : ds == 2 ? 205 + 16 * d : ds == 3 ? 294 : 256;
+}
+
+inline int corrected(int k, const Keys& x, int raw, int depth) {
+    const int c = value(k, x);
+    return std::clamp(raw + (cfg[k].ds ? int(i64(c) * size_at(cfg[k].ds, depth) / (256 * 131072)) : c / 131072),
+                      int(VALUE_TB_LOSS_IN_MAX_PLY) + 1, int(VALUE_TB_WIN_IN_MAX_PLY) - 1);
 }
 
 inline int bucket(int d) { return d <= 2 ? 0 : d <= 5 ? 1 : d <= 9 ? 2 : 3; }
@@ -300,6 +313,91 @@ inline FILE* out() {
     return f;
 }
 
+// Shadows of the continuation histories with other rules for the decay
+constexpr int         NCH = 8;
+constexpr const char* chName[NCH] = {"base",        "mean5",      "mean4",      "mean5_const",
+                                     "mix5",        "mix4",       "sum",        "mean5_twice"};
+inline std::vector<i16>      chs[NCH];
+inline const PieceToHistory* chBase = nullptr;
+inline double                chStat[NCH][6];
+inline u64                   chMis;
+inline std::vector<u32>      chRank[NCH];  // [order][depth bucket][result][score]
+
+inline usize ch_index(const Stack* ss, int i, int off) {
+    return usize((ss - i)->continuationHistory - chBase) * 1024 + usize(off);
+}
+
+inline void ch_update(const Stack* ss, Piece pc, Square to, int bonus, bool only) {
+    static constexpr int P[5] = {1, 2, 3, 4, 6}, W[5] = {511, 345, 151, 257, 203};
+    if (!chBase)
+        return;
+    const int off = int(pc) * 64 + int(to);
+    for (int k = 0; k < NCH; ++k)
+    {
+        i16* e[5];
+        int  sum = 0;
+        for (int j = 0; j < 5; ++j)
+        {
+            e[j] = &chs[k][ch_index(ss, P[j], off)];
+            sum += *e[j];
+        }
+        if (k == 0)
+            for (int j = 0; j < 5; ++j)
+                chMis += int((*(ss - P[j])->continuationHistory)[pc][to]) != *e[j];
+        double* st = chStat[k];
+        st[0] += 1;
+        st[1] += double(sum) * sum;
+        st[2] += double(*e[0] + *e[1]) * (*e[0] + *e[1]);
+        st[3] += double(*e[0]) * *e[0];
+        st[4] += std::abs(*e[0]) >= 29000;
+        st[5] += *e[0];
+        const bool spread = k == 1 || k == 2 || k == 6 || k == 7;
+        int        pos    = 0;
+        for (int j = 0; j < 5; ++j)
+        {
+            if (ss->inCheck && P[j] > 2)
+                break;
+            if (!(ss - P[j])->currentMove.is_ok())
+                continue;
+            const int v = *e[j];
+            pos += v > 0;
+            const int m = 96 + 5 * pos;
+            int       b = spread ? (bonus + 33) * W[j] * m / 65536
+                                 : bonus * W[j] * m / 65536 + 73 * (j == 0);
+            if (only && !spread && j)
+                continue;
+            if (k == 7)
+                b *= 2;
+            const int base = k == 0                         ? v
+                           : k == 1 || k == 3 || k == 7     ? sum / 5
+                           : k == 2                         ? sum / 4
+                           : k == 4                         ? (v + sum / 5) / 2
+                           : k == 5                         ? (v + sum / 4) / 2
+                                                            : sum;
+            *e[j] = i16(std::clamp(v + b - base * std::abs(b) / 30000, -30000, 30000));
+        }
+    }
+}
+
+// The quiet move ordering score with every shadow, before the move is searched
+inline void ch_scores(const Stack* ss, Piece pc, Square to, int rest, int* out) {
+    const int off = int(pc) * 64 + int(to);
+    for (int k = 0; k < NCH; ++k)
+    {
+        out[k] = rest;
+        for (int i : {1, 2, 3, 4, 6})
+            out[k] += chs[k][ch_index(ss, i, off)];
+    }
+}
+
+inline void ch_result(const int* score, int order, int depthBucket, bool good) {
+    for (int k = 0; k < NCH; ++k)
+    {
+        const int bin = std::clamp((score[k] + 184320) / 720, 0, 511);
+        ++chRank[k][((order * 4 + depthBucket) * 2 + good) * 512 + bin];
+    }
+}
+
 // Totals since the start of the process, written again after every game
 inline void totals() {
     if (!nodesS[0])
@@ -338,6 +436,21 @@ inline void totals() {
         row("chH", h, 32);
     row("quiet", &qu.n, 8);
     row("ttc", &ttc[0][0], 8);
+    row("chMis", &chMis, 1);
+    for (int k = 0; k < NCH; ++k)
+    {
+        std::fprintf(f, "S %s", chName[k]);
+        for (double v : chStat[k])
+            std::fprintf(f, " %.10g", v);
+        std::fprintf(f, "\n");
+        for (int g = 0; g < 24 && !chRank[k].empty(); ++g)
+        {
+            std::fprintf(f, "H %s %d", chName[k], g);
+            for (int b = 0; b < 512; ++b)
+                std::fprintf(f, " %u", chRank[k][g * 512 + b]);
+            std::fprintf(f, "\n");
+        }
+    }
     std::fclose(f);
 }
 
@@ -383,6 +496,11 @@ inline void flush_block() {
 inline void clear() {
     flush_block();
     totals();
+    for (int k = 0; k < NCH; ++k)
+    {
+        chs[k].assign(usize(4096) * 1024, i16(-553));
+        chRank[k].resize(24 * 512);
+    }
     sets.resize(NSH);
     for (int k = 0; k < NSH; ++k)
     {
@@ -400,13 +518,15 @@ inline void clear() {
 }
 
 // The corrected evaluations of all sets at the start of a node
-inline void enter(const Worker& w, const Position& pos, Stack* ss, int raw, int eval) {
+inline void
+enter(const Worker& w, const Position& pos, Stack* ss, int raw, int eval, int depth) {
     const Keys x = make_keys(w, pos, ss);
-    ss->instRaw  = raw;
+    ss->instRaw   = raw;
+    ss->instDepth = depth;
     ss->instCplx =
       std::abs(eval) < VALUE_TB_WIN_IN_MAX_PLY ? std::abs(eval - int(ss->staticEval)) : 0;
     for (int k = 0; k < NSH; ++k)
-        ss->instEval[k] = corrected(k, x, raw);
+        ss->instEval[k] = corrected(k, x, raw, depth);
     mismatch += ss->instEval[0] != int(ss->staticEval);
 
     const Slot t   = slots(0, x);
@@ -421,21 +541,10 @@ inline void enter(const Worker& w, const Position& pos, Stack* ss, int raw, int 
 
 inline void repetition(const Worker& w, const Position& pos, Stack* ss, int depth, int raw) {
     const Keys x = make_keys(w, pos, ss);
-    const int  e = corrected(0, x, raw);
+    const int  e = corrected(0, x, raw, depth);
     const int  b = bucket(depth);
     ++repS[b][e < -300 ? 1 : e < -100 ? 2 : e < -30 ? 3 : e < 0 ? 4 : e < 30 ? 5 : 6];
     repE[b] += std::max(-e, 0);
-    for (int k = 0; k < NSH; ++k)
-        if (const int r = cfg[k].rep)
-        {
-            int v = corrected(k, x, raw);
-            if (v >= 0 || (r == 4 && depth < 6))
-                continue;
-            if (r == 2)
-                v = std::max(v, -100);
-            const int bonus = 1057 * std::min(-v * depth * 12 / 128, 256) / 1024;
-            update(k, x, r == 3 ? bonus / 4 : bonus);
-        }
 }
 
 // A value of the transposition table ends the node
@@ -445,15 +554,16 @@ ttcut(const Worker& w, const Position& pos, const Stack* ss, int v, bool lower, 
         return;
     const Keys x = make_keys(w, pos, ss);
     for (int k = 0; k < NSH; ++k)
-        if (cfg[k].ttcut)
+        if (cfg[k].ttcut & (lower ? 1 : 2))
         {
             const int e = ss->instEval[k];
-            ++ttc[bucket(depth)][(v > e) == lower];
+            if (k == 1)
+                ++ttc[bucket(depth)][(v > e) == lower];
             if ((v > e) != lower)
                 continue;
             const int bonus = std::clamp((v - e) * depth * (lower ? 12 : 19) / 128,
                                          -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-            update(k, x, bonus / 2);
+            update(k, x, bonus * cfg[k].ttw / 1024);
         }
 }
 
@@ -461,7 +571,8 @@ inline void multicut(const Worker& w, const Position& pos, const Stack* ss, int 
     const Keys x = make_keys(w, pos, ss);
     for (int k = 0; k < NSH; ++k)
     {
-        const int e = cfg[k].fresh ? corrected(k, x, ss->instRaw) : ss->instEval[k];
+        const int e =
+          cfg[k].fresh ? corrected(k, x, ss->instRaw, ss->instDepth) : ss->instEval[k];
         if (v > e)
             update(k, x, std::min((v - e) * 755 / 1024, 274));
     }
@@ -519,7 +630,7 @@ learn(const Worker& w, const Position& pos, const Stack* ss, Move best, int v, i
     const int stale = ss->instEval[0];
     if ((v > stale) == bool(best))
     {
-        const int now  = corrected(0, x, ss->instRaw);
+        const int now  = corrected(0, x, ss->instRaw, ss->instDepth);
         const int kind = !cap ? 0 : losing ? 1 : 2;
         ++capBest[b][kind];
         capErr[b][kind] += std::abs(v - stale);
@@ -536,7 +647,8 @@ learn(const Worker& w, const Position& pos, const Stack* ss, Move best, int v, i
         return;
     for (int k = 0; k < NSH; ++k)
     {
-        const int e = cfg[k].fresh ? corrected(k, x, ss->instRaw) : ss->instEval[k];
+        const int e =
+          cfg[k].fresh ? corrected(k, x, ss->instRaw, ss->instDepth) : ss->instEval[k];
         if ((v > e) != bool(best))
             continue;
         const int bonus = std::clamp((v - e) * depth * (best ? 12 : 19) / 128,

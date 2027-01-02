@@ -59,10 +59,19 @@ table("best move is a capture, all depths", ["1"], A)
 table("all nodes", ["0", "1"], A)
 
 cnt = collections.defaultdict(list)
+shadow, hist = {}, {}
 for f in sorted(glob.glob(folder + "/cnt_*.txt")):
     seen = collections.Counter()
     for line in open(f):
         p = line.split()
+        if p[0] == "S":
+            x = [float(y) for y in p[2:]]
+            old = shadow.setdefault(p[1], [0.0] * len(x))
+            shadow[p[1]] = [a + b for a, b in zip(old, x)]
+            continue
+        if p[0] == "H":
+            hist[(f, p[1], int(p[2]))] = [int(y) for y in p[3:]]
+            continue
         key = (p[1], seen[p[1]])
         seen[p[1]] += 1
         v = [float(x) for x in p[2:]]
@@ -118,3 +127,32 @@ for i, n in enumerate((1, 2, 3, 4, 6)):
 print("table cutoffs [depth bucket][no error, error]", ["%.4g" % x for x in c("ttc")])
 g = c("quiet")
 print("quiet updates %.4g" % g[0], "main %.0f pawn %.0f bonus %.0f continuation sum %.0f" % tuple(g[i] / g[0] for i in (1, 2, 3, 4)), "same sign main and pawn %.3f, main and continuation %.3f, bonus above zero %.3f" % (g[5] / g[0], g[6] / g[0], g[7] / g[0]))
+
+print("\n== shadows of the continuation histories, mismatch with the base", c("chMis"))
+for k, v in shadow.items():
+    n = max(v[0], 1)
+    print("%-12s updates %.4g" % (k, v[0]), "rms of the sum %.0f" % math.sqrt(v[1] / n), "of ply 1 and 2 %.0f" % math.sqrt(v[2] / n), "of ply 1 %.0f" % math.sqrt(v[3] / n), "ply 1 at the limit %.4f" % (v[4] / n), "mean of ply 1 %.0f" % (v[5] / n))
+
+
+def auc(bad, good):
+    b, a = 0, 0.0
+    for x, y in zip(bad, good):
+        a += y * (b + 0.5 * x)
+        b += x
+    return a / max(b * sum(good), 1)
+
+
+files = sorted({k[0] for k in hist})
+for order, name in enumerate(("first quiet", "second to fourth quiet", "later quiet")):
+    for b in range(1, 4):
+        g = (order * 4 + b) * 2
+        ref = [auc(hist[(f, "base", g)], hist[(f, "base", g + 1)]) for f in files]
+        out = []
+        for k in shadow:
+            x = [auc(hist[(f, k, g)], hist[(f, k, g + 1)]) - r for f, r in zip(files, ref)]
+            m = sum(x) / len(x)
+            sd = math.sqrt(sum((y - m) ** 2 for y in x) / max(len(x) - 1, 1) / len(x))
+            out.append("%s %+.2f(%.2f)" % (k, 100 * m, 100 * sd))
+        n = sum(sum(hist[(f, "base", g + i)]) for f in files for i in (0, 1))
+        h = sum(sum(hist[(f, "base", g + 1)]) for f in files)
+        print(name, "depth bucket", b, "moves %.3g" % n, "good %.4f" % (h / max(n, 1)), "area for the base %.4f" % (sum(ref) / len(ref)), "| change x100:", " ".join(out))
