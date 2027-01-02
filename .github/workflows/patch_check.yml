@@ -1,0 +1,45 @@
+name: Patch check
+
+# One short job for one patch. This file is only on a branch named ci-<patch branch>, which is the
+# patch branch plus this commit. A patch branch does not have the file, so pushing it starts nothing.
+on:
+  push:
+    branches:
+      - 'ci-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patch-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: bench twice, debug bench once
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build with gcc and bench twice
+        run: |
+          echo "RESULT patch $(git log -1 --format='%h %s' HEAD^) src $(git rev-parse HEAD:src)"
+          make -j4 build ARCH=x86-64-avx2 COMP=gcc > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          a=$(../tests/signature.sh)
+          b=$(../tests/signature.sh)
+          echo "RESULT bench $a and $b, warnings $(grep -c 'warning:' build.log || true)"
+          if [ -z "$a" ] || [ "$a" != "$b" ]; then echo "the two runs differ"; exit 1; fi
+          echo "BENCH=$a" >> "$GITHUB_ENV"
+      - name: Build with asserts and bench once
+        run: |
+          make clean > /dev/null 2>&1
+          export CXXFLAGS="-Werror -D_GLIBCXX_DEBUG"
+          make -j4 build ARCH=x86-64-avx2 COMP=gcc optimize=no debug=yes > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          ../tests/signature.sh "$BENCH"
