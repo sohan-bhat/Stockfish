@@ -1,0 +1,156 @@
+{
+ "base": {
+  "name": "base",
+  "ref": "f520c97ee70bf4051529a365d5eee2303d0da3a9",
+  "flags": ""
+ },
+ "candidates": [
+  {
+   "name": "same",
+   "flags": ""
+  },
+  {
+   "name": "nounroll",
+   "flags": "-fno-unroll-loops"
+  },
+  {
+   "name": "novect",
+   "flags": "-fno-tree-vectorize"
+  },
+  {
+   "name": "noslp",
+   "flags": "-fno-tree-slp-vectorize"
+  },
+  {
+   "name": "nosplitpaths",
+   "flags": "-fno-split-paths"
+  },
+  {
+   "name": "nounswitch",
+   "flags": "-fno-unswitch-loops -fno-split-loops"
+  },
+  {
+   "name": "nogcsereload",
+   "flags": "-fno-gcse-after-reload"
+  },
+  {
+   "name": "nogcse",
+   "flags": "-fno-gcse"
+  },
+  {
+   "name": "nopartpre",
+   "flags": "-fno-tree-partial-pre"
+  },
+  {
+   "name": "iraall",
+   "flags": "-fira-region=all"
+  },
+  {
+   "name": "iraone",
+   "flags": "-fira-region=one"
+  },
+  {
+   "name": "ipapta",
+   "flags": "-fipa-pta"
+  },
+  {
+   "name": "nosched2",
+   "flags": "-fno-schedule-insns2"
+  },
+  {
+   "name": "sched1",
+   "flags": "-fschedule-insns -fsched-pressure"
+  },
+  {
+   "name": "noalign",
+   "flags": "-fno-align-jumps -fno-align-labels -fno-align-loops"
+  },
+  {
+   "name": "func64",
+   "flags": "-falign-functions=64"
+  },
+  {
+   "name": "hot999",
+   "flags": "--param=hot-bb-count-ws-permille=999"
+  },
+  {
+   "name": "hot950",
+   "flags": "--param=hot-bb-count-ws-permille=950"
+  },
+  {
+   "name": "tunehsw",
+   "flags": "-mtune=haswell"
+  },
+  {
+   "name": "tunezn3",
+   "flags": "-mtune=znver3"
+  },
+  {
+   "name": "tuneicx",
+   "flags": "-mtune=icelake-server"
+  },
+  {
+   "name": "nopartinl",
+   "flags": "-fno-partial-inlining"
+  },
+  {
+   "name": "nojumptab",
+   "flags": "-fno-jump-tables"
+  },
+  {
+   "name": "noifconv",
+   "flags": "-fno-if-conversion -fno-if-conversion2"
+  },
+  {
+   "name": "moves32",
+   "flags": "-mmove-max=256 -mstore-max=256"
+  },
+  {
+   "name": "nofalsedep",
+   "flags": "-mtune-ctrl=^avoid_false_dep_for_bmi"
+  },
+  {
+   "name": "noldist",
+   "flags": "-fno-tree-loop-distribute-patterns"
+  },
+  {
+   "name": "peeltrace",
+   "flags": "-fpeel-loops -ftracer"
+  },
+  {
+   "name": "noivopts",
+   "flags": "-fno-ivopts"
+  },
+  {
+   "name": "noipacp",
+   "flags": "-fno-ipa-cp"
+  },
+  {
+   "name": "noipasra",
+   "flags": "-fno-ipa-sra"
+  },
+  {
+   "name": "O2",
+   "flags": "-O2"
+  },
+  {
+   "name": "inl100",
+   "flags": "--param=inline-unit-growth=20"
+  },
+  {
+   "name": "nohoist",
+   "flags": "-fno-code-hoisting"
+  }
+ ],
+ "pads": [
+  0
+ ],
+ "rounds": 20,
+ "minutes": 45,
+ "benches": [
+  {
+   "args": "bench",
+   "mode": "pair"
+  }
+ ]
+}
