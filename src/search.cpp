@@ -933,6 +933,12 @@ Value Search::Worker::search(
     ss->ttPv             = excludedMove ? ss->ttPv : PvNode || ttData.is_pv;
     const bool ttCapture = ttData.move && pos.capture_stage(ttData.move);
 
+    [[maybe_unused]] const bool quietHashMove = ttData.move && !ttCapture;
+    [[maybe_unused]] const bool fewCutoffs    = (ss + 1)->cutoffCnt < 2;
+    [[maybe_unused]] const bool hashCapturesPiece =
+      ttCapture && ttData.bound == BOUND_LOWER
+      && PieceValue[pos.piece_on(ttData.move.to_sq())] >= KnightValue;
+
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
 
@@ -1101,15 +1107,17 @@ Value Search::Worker::search(
 
     // Step 9. Futility pruning: child node
     // The depth condition is important for mate finding. It should NOT be tuned.
-    if (!ss->ttPv && depth < (seekMate ? 6 : 19) && eval >= beta && (!ttData.move || ttCapture)
-        && !is_loss(beta) && !is_win(eval))
+    if (!ss->ttPv && depth < (seekMate ? 6 : 19) && eval >= beta
+        && (!quietHashMove || sw(S_RFPQ)) && !is_loss(beta) && !is_win(eval))
     {
         Value futilityMult = std::min(45 + depth * 4, 87);
         futilityMult -= 20 * !ss->ttHit;
 
         Value futilityMargin = futilityMult * depth
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 187260;
+                             + std::abs(correctionValue) / 187260 + 60 * quietHashMove;
+
+        COUNT(quietHashMove && eval - futilityMargin >= beta, 11);
 
         if (eval - futilityMargin >= beta)
             return (702 * beta + 322 * eval) / 1024;
@@ -1117,9 +1125,14 @@ Value Search::Worker::search(
 
     // Step 10. Null move search with verification search
     if (cutNode
-        && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 14 * depth - 46 * improving + 368
-        && !excludedMove && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && beta >= -2028)
+        && ss->staticEval + 50 * ss->priorNMPFailHigh + 25 * (sw(S_NMPCC) && fewCutoffs)
+             >= beta - 14 * depth - 46 * improving + 368
+        && !excludedMove && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && beta >= -2028
+        && !(sw(S_NOTTCAP) && hashCapturesPiece))
     {
+        COUNT(hashCapturesPiece, 4);
+        COUNT(fewCutoffs, 13);
+
         assert((ss - 1)->currentMove != Move::null());
 
         // Null move dynamic reduction based on depth
@@ -1233,6 +1246,13 @@ moves_loop:  // When in check, search starts here
         && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
 
+    const bool hashNearCutoff = cutNode && !excludedMove && depth > 1
+                             && (ttData.bound & BOUND_LOWER) && ttData.depth >= depth - 4
+                             && is_valid(ttData.value) && ttData.value >= beta + 30;
+    COUNT(hashNearCutoff, 10);
+    if (sw(S_TTLOW) && hashNearCutoff)
+        depth--;
+
     const PieceToHistory* contHist[] = {
       (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
@@ -1294,7 +1314,11 @@ moves_loop:  // When in check, search starts here
         {
             // Skip quiet moves if movecount exceeds our threshold
             if (moveCount >= (3 + depth * depth) / (2 - improving))
-                mp.skip_quiet_moves();
+            {
+                COUNT(givesCheck && !capture, 5);
+                if (!(sw(S_CHECKLMP) && givesCheck && !capture))
+                    mp.skip_quiet_moves();
+            }
 
             // Reduced depth of the next LMR search
             int lmrDepth = newDepth - r / 1024;
@@ -1341,6 +1365,11 @@ moves_loop:  // When in check, search starts here
                 Value futilityValue =
                   ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152;
 
+                if (!ss->inCheck && lmrDepth < 12)
+                    COUNT(futilityValue > alpha && futilityValue - 5 * moveCount <= alpha, 9);
+                if (sw(S_QFUT))
+                    futilityValue -= 5 * moveCount;
+
                 // Futility pruning: parent node
                 // (*Scaler): Generally, more frequent futility pruning scales well
                 if (!ss->inCheck && lmrDepth < 12 && futilityValue <= alpha)
@@ -1374,7 +1403,19 @@ moves_loop:  // When in check, search starts here
             && is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER)
             && ttData.depth >= depth - 3 && !is_shuffling(move, ss, pos) && !seekMate)
         {
-            Value singularBeta  = ttData.value - (947 + 970 * (ss->ttPv && !PvNode)) * depth / 1024;
+            const int hashMoveHistory =
+              capture ? 2 * capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES))
+                      : 2 * mainHistory[us][move.raw()] + (*contHist[0])[movedPiece][move.to_sq()]
+                          + (*contHist[1])[movedPiece][move.to_sq()];
+            COUNT(ttData.bound == BOUND_EXACT, 3);
+            COUNT(hashMoveHistory > 0, 8);
+
+            const int singularMargin =
+              (sw(S_EXACT) && ttData.bound == BOUND_EXACT ? 237 : 947)
+              + 970 * (ss->ttPv && !PvNode)
+              + (sw(S_TTMH) ? std::clamp(hashMoveHistory / 64, -256, 256) : 0);
+
+            Value singularBeta  = ttData.value - singularMargin * depth / 1024;
             Depth singularDepth = newDepth / 2;
 
             ss->excludedMove = move;
@@ -1427,6 +1468,23 @@ moves_loop:  // When in check, search starts here
                 extension = -3;
         }
 
+        else if (!rootNode && move == ttData.move && !excludedMove && depth < 8 && !ss->inCheck
+                 && (ttData.bound & BOUND_LOWER) && ss->staticEval <= alpha - 26 && !seekMate)
+        {
+            COUNT(true, 12);
+            extension = sw(S_LDSE);
+        }
+
+        if (sw(S_CHECK) && givesCheck && pos.see_ge(move))
+            r -= 1024;
+        if (sw(S_LOSING) && !givesCheck && !pos.see_ge(move))
+            r += 1024;
+        if (moveCount > 1)
+        {
+            COUNT(givesCheck && pos.see_ge(move), 1);
+            COUNT(!givesCheck && !pos.see_ge(move), 2);
+        }
+
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
         // Step 17. Make the move
@@ -1441,8 +1499,13 @@ moves_loop:  // When in check, search starts here
         {
             // Decrease reduction for PvNodes (*Scaler)
             if (ss->ttPv)
-                r -= 3188 + PvNode * 986 + (is_valid(ttData.value) && ttData.value > alpha) * 889
+            {
+                const bool above = is_valid(ttData.value) && ttData.value > alpha;
+                COUNT(above && !(ttData.bound & BOUND_LOWER), 0);
+                r -= 3188 + PvNode * 986
+                   + (above && (!sw(S_BOUND) || (ttData.bound & BOUND_LOWER))) * 889
                    + (ttData.depth >= depth) * (834 + cutNode * 933);
+            }
 
             // Base reduction offset to compensate for other tweaks
             r += 696;
@@ -1457,6 +1520,10 @@ moves_loop:  // When in check, search starts here
             // Increase reduction if ttMove is a capture
             if (ttCapture)
                 r += 1057;
+
+            COUNT(priorCapture, 6);
+            if (sw(S_PCAP) && priorCapture)
+                r += 512;
 
             // Increase reduction if next ply has a lot of fail high
             if ((ss + 1)->cutoffCnt > 1)
@@ -1513,7 +1580,11 @@ moves_loop:  // When in check, search starts here
                 const bool doDeeperSearch    = d < newDepth && value > bestValue + 58;
                 const bool doShallowerSearch = value < bestValue + 8;
 
+                const bool doEvenDeeperSearch = doDeeperSearch && value > bestValue + 650;
+                COUNT(doEvenDeeperSearch, 7);
+
                 newDepth += doDeeperSearch - doShallowerSearch;
+                newDepth += sw(S_DEEPER2) && doEvenDeeperSearch;
 
                 if (newDepth > d)
                     value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);

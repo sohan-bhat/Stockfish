@@ -42,6 +42,32 @@
 
 namespace Stockfish {
 
+// Switches for a screen of several search ideas in one program
+enum Switch {
+    S_BOUND,     // ttPv credit for a hash value above alpha needs a lower bound
+    S_CHECK,     // reduce checks less when they lose nothing
+    S_LOSING,    // reduce other moves more when they lose material
+    S_EXACT,     // smaller singular margin with an exact bound
+    S_NOTTCAP,   // no null move when the hash move takes a piece
+    S_CHECKLMP,  // a quiet check does not start move count pruning
+    S_PCAP,      // reduce more after a capture by the opponent
+    S_DEEPER2,   // a very good reduced search goes one ply deeper still
+    S_TTMH,      // singular margin grows with the history of the hash move
+    S_QFUT,      // futility pruning of quiet moves grows with the move count
+    S_TTLOW,     // hash value above beta, a few plies too shallow: one ply less
+    S_RFPQ,      // reverse futility with a quiet hash move and a larger margin
+    S_LDSE,      // extend a hash move that failed high with a low eval
+    S_NMPCC      // null move margin by the cutoffs of the next ply
+};
+inline int  gMask = 0;
+inline bool sw(Switch s) { return gMask >> int(s) & 1; }
+
+#ifdef SCREEN_COUNT
+    #define COUNT(cond, slot) dbg_hit_on(cond, slot)
+#else
+    #define COUNT(cond, slot) ((void) 0)
+#endif
+
 // Different node types, used as a template parameter
 enum NodeType {
     NonPV,

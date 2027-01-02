@@ -1,0 +1,38 @@
+name: Search screen
+on:
+  push:
+    branches:
+      - ci-search-screen
+
+permissions:
+  contents: read
+
+jobs:
+  identity:
+    name: bench of every switch
+    if: ${{ !startsWith(github.event.head_commit.message, 'Play') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build
+        working-directory: src
+        run: |
+          make -j4 build ARCH=x86-64-avx2 > build.log 2>&1 || { grep -E "error" build.log | head -40; tail -30 build.log; exit 1; }
+          grep -i "warning" build.log | head -20 || true
+          cp stockfish ../fast
+          make clean > /dev/null 2>&1
+          make -j4 build ARCH=x86-64-avx2 EXTRACXXFLAGS="-DSCREEN_COUNT" > build2.log 2>&1 || { grep -E "error" build2.log | head -40; tail -30 build2.log; exit 1; }
+          cp stockfish ../count
+          make clean > /dev/null 2>&1
+          make -j4 build ARCH=x86-64-avx2 optimize=no debug=yes EXTRACXXFLAGS="-D_GLIBCXX_DEBUG" > build3.log 2>&1 || { grep -E "error" build3.log | head -40; tail -30 build3.log; exit 1; }
+          cp stockfish ../debug
+      - name: Bench
+        run: bash ci/identity.sh
+      - name: Debug bench
+        run: |
+          for m in 0 16383 5461 10922; do
+            printf 'setoption name Mask value %s\nbench 16 1 9 default depth\nquit\n' "$m" | timeout 900 ./debug 2>&1 | grep -E "Nodes searched|ssert|rror" || exit 1
+          done
