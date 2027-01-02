@@ -1245,6 +1245,12 @@ moves_loop:  // When in check, search starts here
         && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
 
+    // If the TT value beats beta by less than that, the node is still likely to
+    // fail high, so search it one ply shallower.
+    if (cutNode && !excludedMove && depth >= 6 && (ttData.bound & BOUND_LOWER)
+        && ttData.depth >= depth - 4 && is_valid(ttData.value) && ttData.value >= beta + 30)
+        depth--;
+
     const PieceToHistory* contHist[] = {
       (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
